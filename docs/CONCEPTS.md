@@ -1,0 +1,127 @@
+# Concepts, explained for interviews
+
+Short notes on every idea used so far. Each section ends with a line you can say out loud.
+
+---
+
+## Phase 0: the Spring Boot skeleton
+
+**Spring's job.** Spring is a container that creates your objects ("beans") and wires
+them together. You write `AccountService(AccountRepository repo)` and Spring passes in
+the repository. This is *dependency injection*: classes ask for what they need instead
+of building it, so tests can swap in fakes and nothing is hard-wired.
+
+**Spring Boot's job.** *Auto-configuration*: it sees the Postgres driver and
+`spring-boot-starter-jdbc` on the classpath and builds a connection pool (HikariCP), a
+`JdbcClient`, and a transaction manager for you. It sees Flyway and runs migrations on
+startup. It sees Spring MVC and starts an embedded Tomcat.
+
+**Stereotypes.** `@RestController` (HTTP layer), `@Service` (business logic,
+transactions), `@Repository` (SQL). Layers only call downward: controller → service → repository.
+
+**Flyway.** Schema changes are numbered SQL files (`V1__ledger_schema.sql`). Flyway
+records which ran in `flyway_schema_history`, so every environment gets the same
+schema in the same order. Never edit a migration that has run; add `V2__...`.
+
+**Testcontainers.** Tests start a real Postgres in Docker instead of using H2 or mocks.
+Our triggers, `RETURNING`, and `FILTER` clauses are Postgres-specific; an in-memory DB
+would give false confidence. `@ServiceConnection` points Spring at the container.
+
+> "I test against real Postgres with Testcontainers because the ledger's guarantees live in the database (constraints, triggers, transactions), and a fake DB can't prove those."
+
+---
+
+## Phase 1: double-entry bookkeeping
+
+**The rule.** Every money movement is a *transaction* with two or more *entries*.
+Total debits must equal total credits. Money is never created or destroyed, only moved.
+
+**Debit and credit are sides, not plus and minus.** What a debit does depends on the
+account type's *normal side*:
+
+| Type | Normal side | Example in a payments app |
+|---|---|---|
+| Asset | Debit | The bank's cash at the settlement bank |
+| Liability | Credit | A customer's wallet (money the bank *owes* the customer) |
+| Income | Credit | Fees earned |
+| Expense | Debit | Cashback paid out |
+| Equity | Credit | Owner's capital |
+
+Alice tops up ₹1,000: **debit** Cash (asset goes up), **credit** Alice's wallet
+(liability goes up). Alice pays Bob ₹250 + ₹0.50 fee: debit Alice 250.50, credit Bob
+250.00, credit Fees 0.50. Three lines, still balanced.
+
+**Accounting equation.** Assets = Liabilities + Equity + (Income − Expenses). The
+Phase 1 test checks it holds after a series of postings.
+
+**Why not just a `balance` column?** A stored balance can drift from history (a bug, a
+race, a manual fix). If balance is always `SUM(entries)`, the history *is* the truth and
+any balance can be audited and recomputed for any point in time. (Later we may cache a
+balance for speed, but it must always be derivable from entries.)
+
+> "Balance is a derived value. The source of truth is an append-only list of balanced entries, so every rupee is traceable."
+
+**Paise as `long`.** `double` can't represent 0.1 exactly, so sums drift. Integers in the
+smallest unit are exact. `Math.addExact` throws on overflow instead of silently wrapping.
+The DB column is `BIGINT` with `CHECK (amount_paise > 0)`; direction carries the sign.
+
+**Append-only.** Postgres triggers reject `UPDATE`, `DELETE` and `TRUNCATE` on ledger
+tables. To fix a mistake you post a *reversing* transaction (Phase 3), the same way an
+accountant never erases a line in the books. This gives a free audit trail.
+
+**Defence in depth.** The balance rule is checked twice:
+1. In Java (`PostingRules`) for fast, friendly errors (HTTP 422).
+2. In Postgres with a `DEFERRABLE INITIALLY DEFERRED` constraint trigger. "Deferred"
+   means it runs at `COMMIT`, after all entries are in; checking each row as it is
+   inserted would fail immediately, because one leg alone is never balanced.
+
+The test `databaseRejectsUnbalancedTransactionEvenIfJavaIsBypassed` writes raw SQL to
+prove the DB catches it even when Java is skipped.
+
+---
+
+## Transactions and `@Transactional`
+
+A database transaction is **ACID**: Atomic (all or nothing), Consistent (constraints
+hold at commit), Isolated (concurrent transactions don't see each other's half-done
+work), Durable (once committed, survives a crash).
+
+`@Transactional` on `JournalService.post` makes Spring wrap the bean in a **proxy**. The
+proxy begins a transaction, calls your method, then commits, or rolls back if a
+`RuntimeException` escapes. So the transaction header and all its entries are saved
+together or not at all.
+
+Gotchas interviewers love:
+- **Self-invocation:** calling a `@Transactional` method from another method *in the same class* skips the proxy, so no transaction starts.
+- **Checked exceptions don't roll back by default**, only unchecked ones (use `rollbackFor` if needed). That is why our exceptions extend `RuntimeException`.
+- `readOnly = true` is a hint that lets the driver/DB optimize; it doesn't make reads magically consistent.
+- Default isolation in Postgres is **READ COMMITTED**. Phase 2 will need locking (`SELECT ... FOR UPDATE`) to stop two concurrent transfers both passing an overdraft check.
+
+---
+
+## JPA vs JDBC: why this project uses `JdbcClient`
+
+| | JPA / Hibernate | JDBC (`JdbcClient`) |
+|---|---|---|
+| You write | Entity classes; SQL is generated | SQL by hand |
+| Strengths | Less boilerplate for CRUD-heavy apps, relationships, caching | Total control, predictable queries, easy to read |
+| Risks | Hidden queries (N+1), *dirty checking* may issue `UPDATE`s you didn't write | More code |
+
+A ledger is insert-heavy, relies on exact SQL (`SUM ... FILTER`, `FOR UPDATE`,
+`RETURNING`) and must never update history. JPA's automatic dirty checking (change a
+field on a managed entity and Hibernate writes an `UPDATE` at flush) works against an
+append-only design. Plain SQL also plays to an existing strength in SQL.
+
+> "I chose JDBC over JPA because the ledger is append-only and correctness-critical. I want every statement to be one I wrote and can reason about. For a CRUD admin panel, I'd happily use JPA."
+
+---
+
+## Java features you'll see
+
+- **`record`**: immutable data class; compiler writes constructor, accessors (`id()`), `equals`, `hashCode`, `toString`. Good for DTOs and rows.
+- **`enum` with fields**: `AccountType.ASSET.normalSide()`.
+- **Text blocks** `"""..."""`: multi-line SQL/JSON strings.
+- **`Optional`**: `findById` returns `Optional<Account>` instead of `null`; `.orElseThrow(...)` turns "missing" into a 404.
+- **Lambdas / method refs**: `RowMapper` is a function `(ResultSet, rowNum) -> Account`.
+- **Bean Validation**: `@NotBlank`, `@Positive` on request records + `@Valid` gives a 400 before your code runs.
+- **`@RestControllerAdvice`**: one place maps exceptions to HTTP status codes (404, 409, 422) as RFC 9457 problem-details JSON.
