@@ -146,3 +146,25 @@ a different body is a 422. The key commits with the money, so a failed transfer 
 trusted: it has no overdraft check. Both need access control before real use.
 
 > "I lock accounts in id order, then check the balance, then post. The idempotency key commits in the same transaction, so a retry can never move money twice."
+---
+
+## Phase 3: state machine, reversals, audit trail
+
+**State machine.** New transfers are `COMPLETED`, or `PENDING` with a hold. `PENDING` becomes
+`COMPLETED` or `FAILED`; `COMPLETED` can become `REVERSED`. Anything else is a 409. Repeating a
+transition that already happened is a no-op, so clients can retry.
+
+**Status is derived.** There is no status column to drift: status is the latest row in the
+append-only `transfer_events`. A Postgres trigger rejects an event that does not continue from
+the current status, and a CHECK rejects illegal transitions, even if Java is bypassed.
+
+**Holds are ledger entries.** A hold moves money from the payer to an in-flight account, so it
+cannot be spent twice. Completing moves it to the payee; failing moves it back.
+
+**Reversals.** A reversal is a new opposite posting; nothing is edited. It is refused if the payee
+no longer has the money.
+
+**Lock, then read.** The status is read in a separate statement after `FOR UPDATE`. A single
+statement would use a snapshot from before the wait and could see a stale status.
+
+> "Status is the last event in an append-only log, and every event points at the ledger transaction that moved the money."

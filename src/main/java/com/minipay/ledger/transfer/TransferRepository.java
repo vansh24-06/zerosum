@@ -5,8 +5,10 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 
 import java.time.OffsetDateTime;
+import java.util.List;
 import java.util.Optional;
 
+/** Insert-only access to transfers and their events: status changes are new rows, never updates. */
 @Repository
 public class TransferRepository {
 
@@ -17,11 +19,31 @@ public class TransferRepository {
             rs.getLong("to_account_id"),
             rs.getLong("amount_paise"),
             rs.getString("description"),
+            TransferStatus.valueOf(rs.getString("first_status")) == TransferStatus.PENDING,
+            TransferStatus.valueOf(rs.getString("status")),
             rs.getLong("ledger_transaction_id"),
             rs.getObject("created_at", OffsetDateTime.class));
 
-    private static final String COLUMNS = "id, idempotency_key, from_account_id, to_account_id, amount_paise, "
-            + "description, ledger_transaction_id, created_at";
+    private static final RowMapper<TransferEvent> EVENT_MAPPER = (rs, rowNum) -> {
+        String from = rs.getString("from_status");
+        return new TransferEvent(
+                rs.getLong("id"),
+                rs.getLong("transfer_id"),
+                from == null ? null : TransferStatus.valueOf(from),
+                TransferStatus.valueOf(rs.getString("to_status")),
+                rs.getString("reason"),
+                rs.getLong("ledger_transaction_id"),
+                rs.getObject("created_at", OffsetDateTime.class));
+    };
+
+    private static final String SELECT = """
+            SELECT t.*,
+                   (SELECT e.to_status FROM transfer_events e WHERE e.transfer_id = t.id ORDER BY e.id LIMIT 1)
+                       AS first_status,
+                   (SELECT e.to_status FROM transfer_events e WHERE e.transfer_id = t.id ORDER BY e.id DESC LIMIT 1)
+                       AS status
+              FROM transfers t
+            """;
 
     private final JdbcClient jdbc;
 
@@ -39,34 +61,68 @@ public class TransferRepository {
                 .update() == 1;
     }
 
-    public Transfer insert(String key, TransferCommand cmd, long ledgerTransactionId) {
+    /** Returns the new transfer's id. The caller must add its first event before committing. */
+    public long insert(String key, TransferCommand cmd, long ledgerTransactionId) {
         return jdbc.sql("""
                         INSERT INTO transfers (idempotency_key, from_account_id, to_account_id, amount_paise,
                                                description, ledger_transaction_id)
                         VALUES (:key, :from, :to, :amount, :description, :txnId)
-                        RETURNING %s
-                        """.formatted(COLUMNS))
+                        RETURNING id
+                        """)
                 .param("key", key)
                 .param("from", cmd.fromAccountId())
                 .param("to", cmd.toAccountId())
                 .param("amount", cmd.amountPaise())
                 .param("description", cmd.description())
                 .param("txnId", ledgerTransactionId)
-                .query(ROW_MAPPER)
+                .query(Long.class)
                 .single();
     }
 
+    public void insertEvent(long transferId, TransferStatus from, TransferStatus to, String reason,
+                            long ledgerTransactionId) {
+        jdbc.sql("""
+                        INSERT INTO transfer_events (transfer_id, from_status, to_status, reason, ledger_transaction_id)
+                        VALUES (:transferId, :from, :to, :reason, :txnId)
+                        """)
+                .param("transferId", transferId)
+                .param("from", from == null ? null : from.name())
+                .param("to", to.name())
+                .param("reason", reason)
+                .param("txnId", ledgerTransactionId)
+                .update();
+    }
+
+    /**
+     * Locks the transfer row; false if it does not exist. Read the status in a SEPARATE statement
+     * afterwards: this one's snapshot was taken before any wait for the lock.
+     */
+    public boolean lock(long id) {
+        return jdbc.sql("SELECT id FROM transfers WHERE id = :id FOR UPDATE")
+                .param("id", id)
+                .query(Long.class)
+                .optional()
+                .isPresent();
+    }
+
     public Optional<Transfer> findByKey(String key) {
-        return jdbc.sql("SELECT " + COLUMNS + " FROM transfers WHERE idempotency_key = :key")
+        return jdbc.sql(SELECT + " WHERE t.idempotency_key = :key")
                 .param("key", key)
                 .query(ROW_MAPPER)
                 .optional();
     }
 
     public Optional<Transfer> findById(long id) {
-        return jdbc.sql("SELECT " + COLUMNS + " FROM transfers WHERE id = :id")
+        return jdbc.sql(SELECT + " WHERE t.id = :id")
                 .param("id", id)
                 .query(ROW_MAPPER)
                 .optional();
+    }
+
+    public List<TransferEvent> events(long transferId) {
+        return jdbc.sql("SELECT * FROM transfer_events WHERE transfer_id = :id ORDER BY id")
+                .param("id", transferId)
+                .query(EVENT_MAPPER)
+                .list();
     }
 }

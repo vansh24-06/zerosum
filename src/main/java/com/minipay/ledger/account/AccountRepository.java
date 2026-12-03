@@ -52,6 +52,13 @@ public class AccountRepository {
                 .optional();
     }
 
+    public Optional<Account> findByCode(String code) {
+        return jdbc.sql("SELECT id, code, name, type, currency, created_at FROM accounts WHERE code = :code")
+                .param("code", code)
+                .query(ROW_MAPPER)
+                .optional();
+    }
+
     /**
      * Locks the account rows until the current transaction ends. ORDER BY id means everyone
      * locks in the same order, so two opposite transfers (A->B and B->A) cannot deadlock.

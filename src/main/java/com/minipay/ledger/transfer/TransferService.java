@@ -5,11 +5,11 @@ import com.minipay.ledger.account.AccountRepository;
 import com.minipay.ledger.account.AccountService;
 import com.minipay.ledger.common.AccountType;
 import com.minipay.ledger.common.IdempotencyConflictException;
+import com.minipay.ledger.common.IllegalTransitionException;
 import com.minipay.ledger.common.InsufficientFundsException;
 import com.minipay.ledger.common.InvalidPostingException;
 import com.minipay.ledger.common.NotFoundException;
 import com.minipay.ledger.journal.JournalService;
-import com.minipay.ledger.journal.LedgerTransaction;
 import com.minipay.ledger.journal.PostingLine;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
@@ -17,8 +17,15 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
 
+/**
+ * Creates transfers and moves them through {@link TransferStatus}. Each step posts to the ledger and
+ * appends an event in ONE transaction. READ COMMITTED is explicit because correctness depends on it:
+ * each statement after a lock sees what committed while we waited.
+ */
 @Service
 public class TransferService {
+
+    static final String IN_FLIGHT_CODE = "system:transfers-in-flight";
 
     private final TransferRepository transfers;
     private final AccountRepository accountRows;
@@ -38,11 +45,8 @@ public class TransferService {
     }
 
     /**
-     * Moves money between two wallets, at most once per idempotency key, never overdrawing.
-     *
-     * <p>READ COMMITTED is stated explicitly because correctness depends on it: each statement
-     * gets a fresh snapshot, so the balance query sees what committed while we waited for the lock.
-     * {@link JournalService#post} joins this same transaction (default REQUIRED propagation).
+     * Starts a transfer, at most once per idempotency key, never overdrawing. One-step transfers
+     * complete here; with {@code hold} the money is parked in flight until {@link #complete} or {@link #fail}.
      */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public Result transfer(String idempotencyKey, TransferCommand cmd) {
@@ -63,22 +67,89 @@ public class TransferService {
         if (locked.size() != 2) {
             throw new InvalidPostingException("Transfer references an unknown account");
         }
-        if (locked.stream().anyMatch(a -> a.type() != AccountType.LIABILITY)) {
+        if (locked.stream().anyMatch(a -> a.type() != AccountType.LIABILITY || a.code().equals(IN_FLIGHT_CODE))) {
             throw new InvalidPostingException("Transfers are only allowed between wallets (LIABILITY accounts)");
         }
-        if (accounts.balanceOf(cmd.fromAccountId()).balancePaise() < cmd.amountPaise()) {
-            throw new InsufficientFundsException("Insufficient funds in account " + cmd.fromAccountId());
-        }
+        requireFunds(cmd.fromAccountId(), cmd.amountPaise());
 
-        LedgerTransaction posted = journal.post(cmd.description(), List.of(
-                PostingLine.debit(cmd.fromAccountId(), cmd.amountPaise()),
-                PostingLine.credit(cmd.toAccountId(), cmd.amountPaise())));
-        return new Result(transfers.insert(idempotencyKey, cmd, posted.id()), false);
+        long destination = cmd.hold() ? inFlightId() : cmd.toAccountId();
+        long txnId = move(cmd.description(), cmd.fromAccountId(), destination, cmd.amountPaise());
+        long id = transfers.insert(idempotencyKey, cmd, txnId);
+        transfers.insertEvent(id, null, cmd.hold() ? TransferStatus.PENDING : TransferStatus.COMPLETED,
+                "created", txnId);
+        return new Result(get(id), false);
+    }
+
+    /** PENDING -> COMPLETED: held money goes to the payee. */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public Transfer complete(long id) {
+        return transition(id, TransferStatus.COMPLETED, "completed");
+    }
+
+    /** PENDING -> FAILED: held money goes back to the payer. */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public Transfer fail(long id, String reason) {
+        return transition(id, TransferStatus.FAILED, reason);
+    }
+
+    /** COMPLETED -> REVERSED: the payee gives the money back, if they still have it. */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public Transfer reverse(long id, String reason) {
+        return transition(id, TransferStatus.REVERSED, reason);
+    }
+
+    /** Repeating a transition that already happened is a no-op, so clients can safely retry. */
+    private Transfer transition(long id, TransferStatus target, String reason) {
+        if (!transfers.lock(id)) {
+            throw new NotFoundException("Transfer " + id + " not found");
+        }
+        Transfer t = get(id);
+        if (t.status() == target) {
+            return t;
+        }
+        if (!t.status().canBecome(target)) {
+            throw new IllegalTransitionException(
+                    "Transfer %d is %s and cannot become %s".formatted(id, t.status(), target));
+        }
+        String description = target + " transfer " + id;
+        long txnId = switch (target) {
+            case COMPLETED -> move(description, inFlightId(), t.toAccountId(), t.amountPaise());
+            case FAILED -> move(description, inFlightId(), t.fromAccountId(), t.amountPaise());
+            case REVERSED -> {
+                accountRows.lockInIdOrder(List.of(t.fromAccountId(), t.toAccountId()));
+                requireFunds(t.toAccountId(), t.amountPaise());
+                yield move(description, t.toAccountId(), t.fromAccountId(), t.amountPaise());
+            }
+            case PENDING -> throw new IllegalStateException("nothing transitions to PENDING");
+        };
+        transfers.insertEvent(id, t.status(), target, reason, txnId);
+        return get(id);
     }
 
     @Transactional(readOnly = true)
     public Transfer get(long id) {
         return transfers.findById(id)
                 .orElseThrow(() -> new NotFoundException("Transfer " + id + " not found"));
+    }
+
+    @Transactional(readOnly = true)
+    public List<TransferEvent> events(long id) {
+        get(id); // 404 if the transfer doesn't exist
+        return transfers.events(id);
+    }
+
+    private long move(String description, long from, long to, long paise) {
+        return journal.post(description, List.of(PostingLine.debit(from, paise), PostingLine.credit(to, paise))).id();
+    }
+
+    private void requireFunds(long accountId, long paise) {
+        if (accounts.balanceOf(accountId).balancePaise() < paise) {
+            throw new InsufficientFundsException("Insufficient funds in account " + accountId);
+        }
+    }
+
+    // Not locked: a transfer only takes out what its own hold put in, so no balance check is needed.
+    private long inFlightId() {
+        return accountRows.findByCode(IN_FLIGHT_CODE).orElseThrow().id();
     }
 }
