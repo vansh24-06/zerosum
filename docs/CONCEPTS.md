@@ -125,3 +125,24 @@ append-only design. Plain SQL also plays to an existing strength in SQL.
 - **Lambdas / method refs**: `RowMapper` is a function `(ResultSet, rowNum) -> Account`.
 - **Bean Validation**: `@NotBlank`, `@Positive` on request records + `@Valid` gives a 400 before your code runs.
 - **`@RestControllerAdvice`**: one place maps exceptions to HTTP status codes (404, 409, 422) as RFC 9457 problem-details JSON.
+
+---
+
+## Phase 2: safe transfers
+
+**The double-spend race.** Two requests both read balance 100, both see enough, both spend
+100. Fix: `SELECT ... FOR UPDATE` on the account rows *before* reading the balance. The
+second request waits, and under READ COMMITTED its next statement sees the first one's entries.
+
+**Deadlocks.** A->B locks A then B; B->A locks B then A; each waits for the other forever.
+Fix: always lock in the same order (`ORDER BY id`).
+
+**Idempotency keys.** A client that times out cannot know whether the payment happened, so it
+retries with the same key. The first statement inserts the key (`ON CONFLICT DO NOTHING`); a
+concurrent duplicate waits on the primary key, then returns the original transfer. Same key with
+a different body is a 422. The key commits with the money, so a failed transfer releases it.
+
+**Scope.** Keys are global (there is no login yet), and the raw `/ledger-transactions` API is
+trusted: it has no overdraft check. Both need access control before real use.
+
+> "I lock accounts in id order, then check the balance, then post. The idempotency key commits in the same transaction, so a retry can never move money twice."

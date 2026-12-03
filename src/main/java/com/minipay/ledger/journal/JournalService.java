@@ -5,6 +5,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -38,7 +39,12 @@ public class JournalService {
 
         JournalRepository.TxnRow txn = journal.insertTransaction(description);
         List<LedgerTransaction.Entry> entries = new ArrayList<>(lines.size());
-        for (PostingLine line : lines) {
+        // Inserting an entry share-locks its account row (foreign key check). Going in account order,
+        // like TransferService does, keeps raw postings from deadlocking with transfers.
+        List<PostingLine> ordered = lines.stream()
+                .sorted(Comparator.comparingLong(PostingLine::accountId))
+                .toList();
+        for (PostingLine line : ordered) {
             entries.add(journal.insertEntry(txn.id(), line));
         }
         // On return the proxy commits; Postgres' deferred trigger re-checks the balance then.

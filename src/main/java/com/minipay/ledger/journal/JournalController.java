@@ -13,8 +13,8 @@ import org.springframework.web.bind.annotation.*;
 import java.util.List;
 
 /**
- * Low-level posting API. In Phase 2 a higher-level /transfers API (with idempotency keys,
- * overdraft checks and locking) will sit on top of {@link JournalService}.
+ * Low-level, trusted posting API (top-ups, fees, adjustments): no overdraft check or idempotency.
+ * Customer payments go through /transfers, which adds both on top of {@link JournalService}.
  */
 @RestController
 public class JournalController {

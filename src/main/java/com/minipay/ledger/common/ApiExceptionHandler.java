@@ -23,6 +23,11 @@ public class ApiExceptionHandler {
         return ProblemDetail.forStatusAndDetail(HttpStatus.UNPROCESSABLE_CONTENT, e.getMessage());
     }
 
+    @ExceptionHandler({InsufficientFundsException.class, IdempotencyConflictException.class})
+    ProblemDetail rejectedTransfer(RuntimeException e) {
+        return ProblemDetail.forStatusAndDetail(HttpStatus.UNPROCESSABLE_CONTENT, e.getMessage());
+    }
+
     @ExceptionHandler(DuplicateKeyException.class)
     ProblemDetail duplicate(DuplicateKeyException e) {
         return ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, "Resource already exists");

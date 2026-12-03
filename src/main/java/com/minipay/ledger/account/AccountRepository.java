@@ -6,6 +6,8 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 
 import java.time.OffsetDateTime;
+import java.util.Collection;
+import java.util.List;
 import java.util.Optional;
 
 /**
@@ -48,6 +50,23 @@ public class AccountRepository {
                 .param("id", id)
                 .query(ROW_MAPPER)
                 .optional();
+    }
+
+    /**
+     * Locks the account rows until the current transaction ends. ORDER BY id means everyone
+     * locks in the same order, so two opposite transfers (A->B and B->A) cannot deadlock.
+     */
+    public List<Account> lockInIdOrder(Collection<Long> ids) {
+        return jdbc.sql("""
+                        SELECT id, code, name, type, currency, created_at
+                          FROM accounts
+                         WHERE id IN (:ids)
+                         ORDER BY id
+                           FOR UPDATE
+                        """)
+                .param("ids", ids)
+                .query(ROW_MAPPER)
+                .list();
     }
 
     /**

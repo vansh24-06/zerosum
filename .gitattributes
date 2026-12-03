@@ -1,0 +1,5 @@
+* text=auto
+# The Unix wrapper breaks with CRLF line endings. Flyway ignores line endings in checksums, but keep SQL stable too.
+mvnw  text eol=lf
+*.sql text eol=lf
+*.cmd text eol=crlf
