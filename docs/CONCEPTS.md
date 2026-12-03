@@ -206,3 +206,53 @@ rows are kept; a real system would archive them. Polling adds up to a second of 
 ack. The consumer keeps the same `processed_events` check, because Kafka can redeliver too.
 
 > "I write the event in the same transaction as the state change, publish at least once, and deduplicate in the consumer, so the effect happens exactly once."
+
+---
+
+## Phase 5: daily reconciliation
+
+**Why.** Our ledger can be perfectly balanced and still disagree with the other bank. Reconciliation
+compares two independent records of the same day and lists every difference. Here the other side is a
+simulated CSV file, with errors injected on purpose.
+
+**What is compared.** Transfers that became `COMPLETED` or `REVERSED` that day; amounts come from the
+ledger entries. Holds, failures and raw postings such as top-ups do not settle, so they are left out.
+Both sides share a *reference*, such as `T42-PAYMENT` or `T42-REVERSAL`.
+
+**Exception types.**
+
+| Type | Meaning | Possible cause |
+|---|---|---|
+| `MISSING_IN_FILE` | Only the ledger has it | Other bank never processed it, or a cut-off difference |
+| `MISSING_IN_LEDGER` | Only the file has it | We lost it, or it belongs to another day |
+| `AMOUNT_MISMATCH` | Both have it, amounts differ | Fee, currency or data error |
+| `DUPLICATE_IN_FILE` | Extra line for one reference | File error, or a real double charge |
+
+With duplicates, the line that agrees with the ledger is the match and the rest are exceptions. Every
+ledger item and every file line ends up in the results: nothing is silently skipped.
+
+**Safe to rerun.** A rerun deletes and rewrites the day's results in *one transaction*. Same inputs give
+the same results; a corrected file clears its old exceptions; a rerun that fails rolls back and keeps
+the previous result. Deleting is fine here because results are *derived*; the ledger is never touched.
+
+**Lock, then read (again).** `pg_advisory_xact_lock` on the date makes runs of one day take turns. The
+file and ledger are read after the lock, so a slow run cannot overwrite a newer result with old data.
+
+**Trailer.** The last line holds the line count and total. Without it, a half-delivered file would look
+like hundreds of missing transactions. A bad file is rejected whole.
+
+**Cut-off.** A day is midnight to midnight in India. `created_at` is when the transaction *started*, so
+one that starts at 23:59:59 belongs to that day even if it commits later. The job runs at 02:00, and a
+rerun picks up anything late. Reconciling today is allowed but provisional.
+
+**Exceptions are not auto-fixed.** A mismatch says the records differ, not who is right. A person
+investigates and posts a correcting entry.
+
+**Testing honestly.** The generator and the job share the query that reads the ledger, so a bug there
+could cancel out. The mismatch tests therefore use hand-written files; the generator has its own test.
+
+**Trade-offs.** Only the latest result per day is kept; the file's SHA-256 shows which file it came from.
+Payer and payee are not compared, and a payment in the next day's file shows up as two exceptions. A
+day is loaded into memory; large volumes would be compared in SQL from a staging table.
+
+> "Reconciliation matches two independent records by reference, classifies every difference, and replaces a day's results atomically, so it can be rerun any time without duplicates."

@@ -1,5 +1,6 @@
 package com.minipay.ledger.common;
 
+import com.minipay.ledger.reconciliation.BadSettlementFileException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
@@ -25,6 +26,11 @@ public class ApiExceptionHandler {
 
     @ExceptionHandler({InsufficientFundsException.class, IdempotencyConflictException.class})
     ProblemDetail rejectedTransfer(RuntimeException e) {
+        return ProblemDetail.forStatusAndDetail(HttpStatus.UNPROCESSABLE_CONTENT, e.getMessage());
+    }
+
+    @ExceptionHandler(BadSettlementFileException.class)
+    ProblemDetail badSettlementFile(BadSettlementFileException e) {
         return ProblemDetail.forStatusAndDetail(HttpStatus.UNPROCESSABLE_CONTENT, e.getMessage());
     }
 

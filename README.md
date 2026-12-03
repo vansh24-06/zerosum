@@ -7,6 +7,7 @@ A double-entry payments ledger (a mini UPI-style backend) built with Java 21, Sp
 - **Safe transfers:** idempotency keys, account locks and overdraft checks
 - **Lifecycle:** hold, complete, fail or reverse, with an audit trail
 - **Events:** transactional outbox, at-least-once delivery, duplicate-safe consumers
+- **Reconciliation:** daily check against a settlement file; mismatches become exceptions
 
 ## Run
 
@@ -32,6 +33,9 @@ Needs JDK 21 and Docker.
 | POST | `/transfers/{id}/reverse` | Reverse a completed transfer |
 | GET | `/transfers/{id}` | Transfer details and status |
 | GET | `/transfers/{id}/events` | Audit trail |
+| POST | `/reconciliations/{date}/simulated-file` | Write a fake settlement file, with chosen errors |
+| POST | `/reconciliations/{date}` | Reconcile a day; safe to rerun |
+| GET | `/reconciliations/{date}` | Matches and exceptions |
 | GET | `/actuator/health` | Health check |
 
 A learning project: there is no authentication, so don't expose it publicly.
@@ -43,6 +47,6 @@ Design notes are in [docs/CONCEPTS.md](docs/CONCEPTS.md).
 - [x] 2. Safe transfers
 - [x] 3. Transfer state machine, reversals, audit trail
 - [x] 4. Transactional outbox → events (in-app publisher; Kafka optional later)
-- [ ] 5. Daily reconciliation against a simulated settlement file
+- [x] 5. Daily reconciliation against a simulated settlement file
 - [ ] 6. Docker Compose, CI, load test
 - [ ] 7. Payment kill switch / cooling-off risk engine
