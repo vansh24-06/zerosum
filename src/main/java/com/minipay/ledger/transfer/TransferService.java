@@ -11,6 +11,8 @@ import com.minipay.ledger.common.InvalidPostingException;
 import com.minipay.ledger.common.NotFoundException;
 import com.minipay.ledger.journal.JournalService;
 import com.minipay.ledger.journal.PostingLine;
+import com.minipay.ledger.outbox.OutboxRepository;
+import com.minipay.ledger.outbox.TransferChanged;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
@@ -31,13 +33,16 @@ public class TransferService {
     private final AccountRepository accountRows;
     private final AccountService accounts;
     private final JournalService journal;
+    private final OutboxRepository outbox;
 
     public TransferService(TransferRepository transfers, AccountRepository accountRows,
-                           AccountService accounts, JournalService journal) {
+                           AccountService accounts, JournalService journal,
+                           OutboxRepository outbox) {
         this.transfers = transfers;
         this.accountRows = accountRows;
         this.accounts = accounts;
         this.journal = journal;
+        this.outbox = outbox;
     }
 
     /** @param replayed true if this key had already succeeded and no money moved this time */
@@ -75,7 +80,7 @@ public class TransferService {
         long destination = cmd.hold() ? inFlightId() : cmd.toAccountId();
         long txnId = move(cmd.description(), cmd.fromAccountId(), destination, cmd.amountPaise());
         long id = transfers.insert(idempotencyKey, cmd, txnId);
-        transfers.insertEvent(id, null, cmd.hold() ? TransferStatus.PENDING : TransferStatus.COMPLETED,
+        recordEvent(id, cmd, null, cmd.hold() ? TransferStatus.PENDING : TransferStatus.COMPLETED,
                 "created", txnId);
         return new Result(get(id), false);
     }
@@ -122,7 +127,8 @@ public class TransferService {
             }
             case PENDING -> throw new IllegalStateException("nothing transitions to PENDING");
         };
-        transfers.insertEvent(id, t.status(), target, reason, txnId);
+        TransferCommand cmd = new TransferCommand(t.fromAccountId(), t.toAccountId(), t.amountPaise(), t.description());
+        recordEvent(id, cmd, t.status(), target, reason, txnId);
         return get(id);
     }
 
@@ -136,6 +142,14 @@ public class TransferService {
     public List<TransferEvent> events(long id) {
         get(id); // 404 if the transfer doesn't exist
         return transfers.events(id);
+    }
+
+    /** Audit event and outbox row, in the same transaction as the money. */
+    private void recordEvent(long id, TransferCommand cmd, TransferStatus from, TransferStatus to, String reason,
+                             long txnId) {
+        long eventId = transfers.insertEvent(id, from, to, reason, txnId);
+        outbox.add(eventId, new TransferChanged(id, from == null ? null : from.name(), to.name(),
+                cmd.fromAccountId(), cmd.toAccountId(), cmd.amountPaise(), reason));
     }
 
     private long move(String description, long from, long to, long paise) {

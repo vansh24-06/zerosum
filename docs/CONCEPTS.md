@@ -168,3 +168,41 @@ no longer has the money.
 statement would use a snapshot from before the wait and could see a stale status.
 
 > "Status is the last event in an append-only log, and every event points at the ledger transaction that moved the money."
+
+---
+
+## Phase 4: transactional outbox
+
+**The dual-write problem.** Saving to the database and publishing to a broker are two systems.
+Publish first and the database may roll back (a false event); commit first and the app may crash
+before publishing (a lost event).
+
+**The outbox.** The event is a row in the `outbox` table, written in the *same transaction* as the
+state change: both commit or neither does. A deferred Postgres trigger refuses a transfer event
+with no outbox row, and `Propagation.MANDATORY` refuses to write one outside a transaction.
+
+**At-least-once.** The relay publishes, *then* marks the row sent. A crash in between rolls back, so
+the event is published again. Marking first would be at-most-once, and could lose events.
+
+**Idempotent consumers.** Each consumer inserts `(consumer, event_id)` into `processed_events` in the
+same transaction as its own work. A duplicate hits the primary key and is skipped. This makes the
+*effect* happen once. It only covers work in that transaction: an email or HTTP call still needs an
+idempotency key on the other side.
+
+**Parallel publishers and order.** `FOR UPDATE SKIP LOCKED` lets publishers take different rows. An
+event waits while an earlier one for the same transfer is unsent, so order holds per transfer,
+not across transfers. One stuck event blocks only its own transfer.
+
+**Retries.** A failed publish backs off (1s, 2s, 4s... about a minute) and never gives up. Watch for
+old unsent rows with a growing `attempts` count.
+
+**The crash test.** The tests terminate the publisher's Postgres connection mid-transaction, before
+and after delivery. They check that the event is redelivered but processed once.
+
+**Trade-offs.** The row lock is held while publishing, so a slow broker ties up a connection. Sent
+rows are kept; a real system would archive them. Polling adds up to a second of delay.
+
+**Kafka later.** Add an `EventPublisher` that sends with the transfer id as the key and waits for the
+ack. The consumer keeps the same `processed_events` check, because Kafka can redeliver too.
+
+> "I write the event in the same transaction as the state change, publish at least once, and deduplicate in the consumer, so the effect happens exactly once."

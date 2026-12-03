@@ -6,6 +6,7 @@ A double-entry payments ledger (a mini UPI-style backend) built with Java 21, Sp
 - **Append-only:** balances are the sum of entries; Postgres rejects edits and unbalanced postings
 - **Safe transfers:** idempotency keys, account locks and overdraft checks
 - **Lifecycle:** hold, complete, fail or reverse, with an audit trail
+- **Events:** transactional outbox, at-least-once delivery, duplicate-safe consumers
 
 ## Run
 
@@ -41,7 +42,7 @@ Design notes are in [docs/CONCEPTS.md](docs/CONCEPTS.md).
 - [x] 0-1. Setup and double-entry ledger
 - [x] 2. Safe transfers
 - [x] 3. Transfer state machine, reversals, audit trail
-- [ ] 4. Transactional outbox → events
+- [x] 4. Transactional outbox → events (in-app publisher; Kafka optional later)
 - [ ] 5. Daily reconciliation against a simulated settlement file
 - [ ] 6. Docker Compose, CI, load test
 - [ ] 7. Payment kill switch / cooling-off risk engine

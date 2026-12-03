@@ -209,7 +209,7 @@ class Phase3LifecycleTest {
         assertThatThrownBy(() -> jdbc.sql(insert).params(t.id(), "COMPLETED", "FAILED", txn).update())
                 .hasMessageContaining("legal_transition");
         for (String sql : List.of("UPDATE transfer_events SET reason = 'x'", "DELETE FROM transfer_events",
-                "UPDATE transfers SET amount_paise = 1", "TRUNCATE transfer_events", "TRUNCATE transfers CASCADE")) {
+                "UPDATE transfers SET amount_paise = 1", "TRUNCATE transfer_events CASCADE", "TRUNCATE transfers CASCADE")) {
             assertThatThrownBy(() -> jdbc.sql(sql).update()).hasMessageContaining("append-only");
         }
     }

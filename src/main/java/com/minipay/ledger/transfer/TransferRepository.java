@@ -79,18 +79,20 @@ public class TransferRepository {
                 .single();
     }
 
-    public void insertEvent(long transferId, TransferStatus from, TransferStatus to, String reason,
+    public long insertEvent(long transferId, TransferStatus from, TransferStatus to, String reason,
                             long ledgerTransactionId) {
-        jdbc.sql("""
+        return jdbc.sql("""
                         INSERT INTO transfer_events (transfer_id, from_status, to_status, reason, ledger_transaction_id)
                         VALUES (:transferId, :from, :to, :reason, :txnId)
+                        RETURNING id
                         """)
                 .param("transferId", transferId)
                 .param("from", from == null ? null : from.name())
                 .param("to", to.name())
                 .param("reason", reason)
                 .param("txnId", ledgerTransactionId)
-                .update();
+                .query(Long.class)
+                .single();
     }
 
     /**
