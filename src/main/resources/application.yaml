@@ -1,6 +1,6 @@
 spring:
   application:
-    name: ledger
+    name: zerosum
   datasource:
     # Matches compose.yaml. Tests override this with a Testcontainers Postgres.
     url: jdbc:postgresql://localhost:5432/ledger

@@ -1,0 +1,50 @@
+package com.zerosum.ledger.journal;
+
+import com.zerosum.ledger.account.AccountService;
+import com.zerosum.ledger.common.Direction;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotEmpty;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Positive;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.List;
+
+/**
+ * Low-level, trusted posting API (top-ups, fees, adjustments): no overdraft check or idempotency.
+ * Customer payments go through /transfers, which adds both on top of {@link JournalService}.
+ */
+@RestController
+public class JournalController {
+
+    private final JournalService journal;
+    private final AccountService accounts;
+
+    public JournalController(JournalService journal, AccountService accounts) {
+        this.journal = journal;
+        this.accounts = accounts;
+    }
+
+    public record LineRequest(@NotNull Long accountId, @NotNull Direction direction, @Positive long amountPaise) {
+    }
+
+    public record PostRequest(@NotBlank String description, @NotEmpty List<@Valid LineRequest> lines) {
+    }
+
+    @PostMapping("/ledger-transactions")
+    @ResponseStatus(HttpStatus.CREATED)
+    public LedgerTransaction post(@Valid @RequestBody PostRequest req) {
+        List<PostingLine> lines = req.lines().stream()
+                .map(l -> new PostingLine(l.accountId(), l.direction(), l.amountPaise()))
+                .toList();
+        return journal.post(req.description(), lines);
+    }
+
+    @GetMapping("/accounts/{id}/entries")
+    public List<LedgerTransaction.Entry> entries(@PathVariable long id) {
+        accounts.get(id); // 404 if the account doesn't exist
+        return journal.entriesForAccount(id);
+    }
+}

@@ -13,10 +13,10 @@
         <relativePath/>
     </parent>
 
-    <groupId>com.minipay</groupId>
-    <artifactId>ledger</artifactId>
+    <groupId>com.zerosum</groupId>
+    <artifactId>zerosum</artifactId>
     <version>0.1.0-SNAPSHOT</version>
-    <name>ledger</name>
+    <name>zerosum</name>
     <description>Double-entry payments ledger (mini UPI backend)</description>
 
     <properties>

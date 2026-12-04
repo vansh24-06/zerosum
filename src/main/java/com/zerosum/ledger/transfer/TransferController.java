@@ -1,0 +1,70 @@
+package com.zerosum.ledger.transfer;
+
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Positive;
+import jakarta.validation.constraints.Size;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.List;
+
+@RestController
+@RequestMapping("/transfers")
+public class TransferController {
+
+    private final TransferService service;
+
+    public TransferController(TransferService service) {
+        this.service = service;
+    }
+
+    /** {@code hold} is optional; true starts the transfer as PENDING. */
+    public record TransferRequest(@NotNull Long fromAccountId, @NotNull Long toAccountId,
+                                  @Positive long amountPaise, @NotBlank @Size(max = 200) String description,
+                                  Boolean hold) {
+    }
+
+    public record ReasonRequest(@NotBlank @Size(max = 200) String reason) {
+    }
+
+    /** 201 for a new transfer; 200 plus {@code Idempotency-Replayed: true} for a retry of a successful one. */
+    @PostMapping
+    public ResponseEntity<Transfer> create(
+            @RequestHeader("Idempotency-Key") @NotBlank @Size(max = 255) String idempotencyKey,
+            @Valid @RequestBody TransferRequest req) {
+        TransferService.Result result = service.transfer(idempotencyKey, new TransferCommand(
+                req.fromAccountId(), req.toAccountId(), req.amountPaise(), req.description(),
+                Boolean.TRUE.equals(req.hold())));
+        return ResponseEntity.status(result.replayed() ? HttpStatus.OK : HttpStatus.CREATED)
+                .header("Idempotency-Replayed", String.valueOf(result.replayed()))
+                .body(result.transfer());
+    }
+
+    @PostMapping("/{id}/complete")
+    public Transfer complete(@PathVariable long id) {
+        return service.complete(id);
+    }
+
+    @PostMapping("/{id}/fail")
+    public Transfer fail(@PathVariable long id, @Valid @RequestBody ReasonRequest req) {
+        return service.fail(id, req.reason());
+    }
+
+    @PostMapping("/{id}/reverse")
+    public Transfer reverse(@PathVariable long id, @Valid @RequestBody ReasonRequest req) {
+        return service.reverse(id, req.reason());
+    }
+
+    @GetMapping("/{id}")
+    public Transfer get(@PathVariable long id) {
+        return service.get(id);
+    }
+
+    @GetMapping("/{id}/events")
+    public List<TransferEvent> events(@PathVariable long id) {
+        return service.events(id);
+    }
+}
