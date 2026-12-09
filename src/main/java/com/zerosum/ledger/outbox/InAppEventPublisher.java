@@ -1,5 +1,6 @@
 package com.zerosum.ledger.outbox;
 
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -11,9 +12,11 @@ import java.util.List;
 /**
  * Delivers events to consumers in this process. Each consumer gets its OWN transaction
  * (REQUIRES_NEW), separate from the relay's, so delivery behaves like a real broker: a crash
- * after delivery but before "sent" is recorded causes a redelivery.
+ * after delivery but before "sent" is recorded causes a redelivery. The default publisher; set
+ * {@code ledger.events.publisher=kafka} to use {@link KafkaEventPublisher} instead.
  */
 @Component
+@ConditionalOnProperty(name = "ledger.events.publisher", havingValue = "in-app", matchIfMissing = true)
 public class InAppEventPublisher implements EventPublisher {
 
     private final List<EventConsumer> consumers;

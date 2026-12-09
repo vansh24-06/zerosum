@@ -135,11 +135,19 @@ class Phase4OutboxTest {
         assertThat(unsent()).isZero();
     }
 
+    /** A failing event holds back later events of the SAME ACCOUNTS (per-account order), nothing else. */
     @Test
-    void failureBacksOffAndHoldsBackOnlyThatTransfer() {
+    void failureBacksOffAndHoldsBackOnlyThoseAccounts() {
         Transfer bad = start(true);
         transfers.complete(bad.id());
-        Transfer good = start(false);
+        Transfer sameWallets = start(false); // alice -> bob again: must not overtake bad's events
+        String run = UUID.randomUUID().toString();
+        Account cash = accounts.open("cash2:" + run, "Cash", AccountType.ASSET);
+        Account carol = accounts.open("carol:" + run, "Carol", AccountType.LIABILITY);
+        Account dave = accounts.open("dave:" + run, "Dave", AccountType.LIABILITY);
+        journal.post("top-up", List.of(debit(cash.id(), 400), credit(carol.id(), 400)));
+        Transfer unrelated = transfers.transfer(UUID.randomUUID().toString(),
+                new TransferCommand(carol.id(), dave.id(), 400, "pay")).transfer();
         AtomicInteger failures = new AtomicInteger();
         new OutboxRelay(outbox, event -> {
             if (event.transferId() == bad.id()) {
@@ -149,14 +157,16 @@ class Phase4OutboxTest {
             inApp.publish(event);
         }, tx).drain();
 
-        assertThat(failures).hasValue(1); // backed off, and its second event waited
-        assertThat(messages(good)).hasSize(1);
+        assertThat(failures).hasValue(1); // backed off, and everything behind it on alice/bob waited
+        assertThat(messages(unrelated)).hasSize(1);
+        assertThat(messages(sameWallets)).isEmpty();
         assertThat(jdbc.sql("SELECT last_error FROM outbox WHERE transfer_id = ? AND attempts = 1").param(bad.id())
                 .query(String.class).single()).contains("broker down");
 
         jdbc.sql("UPDATE outbox SET next_attempt_at = now() WHERE sent_at IS NULL").update();
         relay.drain();
         assertThat(messages(bad)).containsExactly("Transfer of ₹4.00 is PENDING", "Transfer of ₹4.00 is COMPLETED");
+        assertThat(messages(sameWallets)).hasSize(1);
     }
 
     @Test

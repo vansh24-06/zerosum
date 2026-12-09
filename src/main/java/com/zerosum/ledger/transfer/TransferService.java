@@ -154,12 +154,15 @@ public class TransferService {
             throw new IllegalTransitionException(
                     "Transfer %d's hold expired at %s".formatted(id, t.holdExpiresAt()));
         }
+        // Lock both wallets (in id order, after the transfer row) for EVERY transition, not just reversals:
+        // then every event touching an account is written under that account's lock, so outbox ids follow
+        // commit order per account, which is what keeps each account's published events in order.
+        accountRows.lockInIdOrder(List.of(t.fromAccountId(), t.toAccountId()));
         String description = target + " transfer " + id;
         long txnId = switch (target) {
             case COMPLETED -> move(description, inFlightId(), t.toAccountId(), t.amountPaise());
             case FAILED -> move(description, inFlightId(), t.fromAccountId(), t.amountPaise());
             case REVERSED -> {
-                accountRows.lockInIdOrder(List.of(t.fromAccountId(), t.toAccountId()));
                 requireFunds(t.toAccountId(), t.amountPaise());
                 yield move(description, t.toAccountId(), t.fromAccountId(), t.amountPaise());
             }

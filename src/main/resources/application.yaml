@@ -8,6 +8,20 @@ spring:
     password: ledger
   flyway:
     enabled: true
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    producer:
+      # Ack only once every in-sync replica has the record. Idempotence stops the producer's own retries
+      # from duplicating or reordering records within a partition.
+      acks: all
+      properties:
+        enable.idempotence: true
+        # send() blocks at most this long waiting for the broker; the producer gives up on a record
+        # after delivery.timeout.ms. Both stay under ledger.events.kafka.ack-timeout, so a failure is
+        # always reported by the producer itself.
+        max.block.ms: 10000
+        request.timeout.ms: 5000
+        delivery.timeout.ms: 15000
 
 server:
   error:
@@ -20,6 +34,14 @@ management:
         include: health,info
 
 ledger:
+  events:
+    # Where outbox events go: in-app (consumers in this process) or kafka.
+    publisher: ${LEDGER_EVENTS_PUBLISHER:in-app}
+    kafka:
+      topic: zerosum.account-events
+      partitions: 6
+      replicas: 1
+      ack-timeout: 30s
   transfers:
     # An unsettled hold is released back to the payer after this long, by a job running every interval.
     hold-ttl: 15m
