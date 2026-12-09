@@ -21,29 +21,50 @@ overdraft attempts are common.
 
 ## Results
 
-| Metric | Value |
-|---|---|
-| HTTP requests | 44,145 (**716 req/s**), 0 failed |
-| Transfers created (201) | 37,505 (**608 transfers/s**) |
-| Idempotent replays (200) | 5,250, every one returned the original transfer |
-| Refused, insufficient funds (422) | 1,187 |
-| Transfer latency p50 / p90 / **p95** / max | 70 / 150 / **183** / 540 ms |
-| Hot-account latency p95 | **200 ms** |
+Two runs on the same machine, each on a fresh stack: **before** (one event per relay transaction) and
+**after** (batched relay, commit "Batch the outbox relay"). `results/summary.json` is the *after* run.
 
-## Correctness checks (all passed)
+| Metric | Before | After |
+|---|---|---|
+| HTTP requests (0 failed in both) | 44,145 (716 req/s) | 39,598 (643 req/s) |
+| Transfers created (201) | 37,505 (**608/s**) | 33,866 (**550/s**) |
+| Idempotent replays (200), all returned the original | 5,250 | 4,789 |
+| Refused, insufficient funds (422) | 1,187 | 740 |
+| Transfer latency p50 / p90 / **p95** / max | 70 / 150 / **183** / 540 ms | 76 / 165 / **201** / 1,620 ms |
+| Hot-account latency p95 | 200 ms | 219 ms |
+| **Outbox backlog when k6 stopped** | **34,150** | **0** (peak during the run: 600) |
+| **Event lag** (written to the outbox → acked by Kafka) | up to **about 6 min** | p50 **0.3 s**, p95 **1.0 s**, max **1.6 s** |
+| Events published per second during the run | about 99 | 563 (= the write rate, 564/s) |
+
+The API numbers are about 10% lower in the *after* run. One run each can't separate noise from cost: the
+relay now does more work at the same time as the API (same CPU, same Postgres), so some of it may be real.
+
+## Correctness checks (all passed, both runs)
 
 - Sum of all 50 wallet balances after the run = sum put in (1,180,000 paise); no wallet negative (k6 teardown)
 - Whole ledger: debits = credits; every single transaction balances (Postgres)
 - No wallet overdrawn; no idempotency key moved money twice (Postgres)
 - No deadlocks or server errors: `http_req_failed` = 0%
-- Kafka holds 75,010 records = exactly 2 × 37,505 outbox events: none lost
+- Kafka holds exactly 2 records per outbox event (before: 75,010 = 2 × 37,505; after: 67,732 = 2 × 33,866):
+  none lost
 
-## Finding: the Kafka relay lags under sustained load
+## Relay capacity (draining a backlog)
 
-At the end of the 60 s run, 34,150 events were still waiting in the outbox. The relay then drained
-them in **345 s (about 99 events/s)** while the API had been writing about 608/s. Nothing is lost (the outbox is
-durable and the check above passed), but events reach Kafka minutes late under this load.
+The live run above shows the relay keeping up, not its ceiling. To measure the ceiling: run the same
+60 s load with the relay switched off (`ledger.outbox.enabled=false`), then switch it on and time the drain.
 
-Why: one relay thread handles one event per database transaction and waits for Kafka's ack before the
-next (about 10 ms per event). Fixes, not yet done: claim and send a batch per transaction, set the producer's
-`linger.ms=0` (we wait for every send anyway), and run several relays (per-account ordering still holds).
+| | Before | After |
+|---|---|---|
+| Drain rate | 100 events/s (9.9 ms per event) | **517 events/s** (36,373 events in 70.4 s, 0 failures) |
+
+**Where the old time went** (measured on this machine): one database transaction per event, with a commit
+that waits for the disk (about 5.8 ms on Docker Desktop), plus the Kafka 4 client's default `linger.ms=5`,
+which held every send for 5 ms before the relay could wait for its ack. Setting only `linger.ms=0` took
+it from 100 to 201 events/s; batching removes the per-event commit.
+
+**What limits it now: the hot wallet.** It is in 30% of these events (10,968 of 36,373). To keep each
+account in order even when a send fails, the relay sends an account's next record only after the previous
+one is acked, so the hot wallet's records go one after another (about 156/s here) while other accounts'
+records are sent in parallel alongside them. A workload without one dominant account would drain faster.
+Going faster would mean relaxing that: pipelining an account's records and trusting the idempotent
+producer's ordering, which can reorder only when a send fails for good. Not needed at this load.

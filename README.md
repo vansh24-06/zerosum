@@ -41,8 +41,8 @@ flowchart LR
     client -->|HTTP + Bearer token| sec --> ctl --> svc
     svc -->|one transaction: entries + event + outbox row| ledger
     svc --> outbox
-    relay -->|claim oldest due row| outbox
-    relay -->|send, wait for ack, then mark sent| kafka
+    relay -->|claim a batch of due rows| outbox
+    relay -->|send the batch, wait for all acks, mark sent| kafka
     expiry --> svc
     recon --> files
     recon --> ledger
@@ -165,18 +165,23 @@ k6, 60 s, 60 concurrent users on one laptop (app, Postgres, Kafka and k6 all on 
 Mixes transfers across 49 wallets, a hot wallet that everyone pays, and concurrent retries of shared
 idempotency keys. Full write-up: [loadtest/RESULTS.md](loadtest/RESULTS.md).
 
-| Throughput | p95 latency | Hot-account p95 | Errors |
-|---|---|---|---|
-| 608 transfers/s (716 req/s) | 183 ms | 200 ms | 0 |
+| Throughput | p95 latency | Hot-account p95 | Errors | Event lag to Kafka (p95 / max) |
+|---|---|---|---|---|
+| 550 transfers/s (643 req/s) | 201 ms | 219 ms | 0 | 1.0 s / 1.6 s |
+
+Before the relay was batched: 608 transfers/s, p95 183 ms, and events reached Kafka up to about 6 minutes late.
 
 After the run: the sum of all balances was unchanged, no wallet was negative, debits equalled credits
 across the ledger, no idempotency key moved money twice, and Kafka held every event.
 
 ## Known limits
 
-- **The Kafka relay lags under sustained load.** It publishes about 99 events/s (one per transaction, waiting
-  for each ack) while the API can write about 600/s; under the load test, events reached Kafka minutes
-  late. None are lost. Fix: batch per transaction, `linger.ms=0`, several relays.
+- **Kafka relay throughput is bounded by the busiest account.** The relay publishes in batches (up to
+  `ledger.outbox.batch-size`, default 500, per transaction). Under the load test it keeps up with the API
+  (about 560 events/s; event lag p95 1.0 s, max 1.6 s; it was about 99 events/s and 6 minutes behind before
+  batching). Draining a backlog it reaches about 517 events/s. One account's records are sent one after
+  another, each after the previous one's ack, so a single very hot account caps the rate
+  ([details](loadtest/RESULTS.md#relay-capacity-draining-a-backlog)).
 - **Idempotency keys are global**, not per user. Reusing another user's key returns 422, which reveals that
   the key exists. Keys should be scoped to the caller.
 - **Tokens can't be revoked** before they expire (15 minutes). No refresh tokens, no login rate limiting.

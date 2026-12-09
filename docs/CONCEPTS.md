@@ -399,8 +399,53 @@ balance is negative, every transaction balances, no idempotency key moved money 
 every event. Contention is deliberate: one *hot* wallet that everyone pays (all lock one row), and shared
 idempotency keys resent concurrently.
 
-**What it found.** The API wrote about 600 transfers/s, but the outbox relay publishes about 99 events/s
-(one per transaction, waiting for each ack), so under sustained load events reach Kafka minutes late. Nothing
-is lost; it's a throughput limit. Next step: batch several events per transaction and run several relays.
+**What it found.** The API wrote about 600 transfers/s, but the outbox relay published about 99 events/s
+(one per transaction, waiting for each ack), so under sustained load events reached Kafka about 6 minutes
+late. Nothing was lost; it was a throughput limit, fixed below.
 
 > "I package it as a non-root multi-stage image, run the full stack with healthchecks gating startup, prove every push in CI against real Postgres and Kafka, and load test it with assertions on the money, not just the latency."
+
+---
+
+## Publisher throughput: batching the relay
+
+**Measure before fixing.** The relay took 9.9 ms per event. About half was `linger.ms`: since Kafka 4 the
+producer waits up to 5 ms for more records before sending, hoping to fill a batch, and the relay was waiting
+on every single send. The rest was one database transaction per event: a commit waits for the disk (about
+6 ms on Docker Desktop). Setting `linger.ms=0` alone doubled the rate (100 → 201 events/s).
+
+**Batching.** Fixed costs (a commit, a network round trip) are paid once per batch instead of once per
+event. The relay claims up to `ledger.outbox.batch-size` rows (default 500) in id order with
+`FOR UPDATE SKIP LOCKED`, hands every record to the producer without waiting, waits once for all acks,
+then marks the delivered rows sent in **one** `UPDATE ... WHERE id = ANY(:ids)`, and commits.
+`ledger.outbox.poll-interval` (default 1s) is how long it sleeps when the outbox is empty.
+
+**Producer settings.**
+- `acks=all`: the broker answers only when every in-sync replica has the record.
+- `enable.idempotence=true`: the producer numbers its records per partition; the broker drops a repeat and
+  rejects a gap, so the producer's own retries can't duplicate or reorder.
+- `max.in.flight.requests.per.connection=5`: how many requests may be sent before the first is answered.
+  More in flight is faster, but idempotence only guarantees order up to 5.
+- `linger.ms=0`: send now. The relay already hands over a whole batch at once.
+
+**Partial failure.** The batch isn't all-or-nothing. Each event is marked sent only if *all* its records
+were acked. A failed event backs off for a retry. Later events in the batch that share an account with it
+are left untouched, so they can't overtake it. Events for other accounts still go through.
+
+**Why records for one account are chained.** The idempotent producer keeps order while it is retrying, but
+once a send fails for good (say its delivery timeout expires) a later record for the same key can still
+succeed. Our retry of the failed one would then land after it. So the relay sends an account's next record
+only after the previous one is acked: a failure stops that account's later records from going out at all.
+Different accounts are sent in parallel. The cost: one very hot account is a chain of round trips.
+
+**Result** (same laptop, same 60 s k6 load). Before: 99 events/s, 34,150 events still queued when the
+load stopped, events up to about 6 minutes late. After: the relay keeps up (backlog never above 600, zero
+at the end), event lag p50 0.3 s, p95 1.0 s, max 1.6 s; draining a backlog runs at 517 events/s, held back
+by the hot wallet, which is in 30% of events.
+
+**Proof.** `KafkaBatchPublisherTest`, against real Kafka and Postgres, with a template that fails chosen
+records: a failure mid-batch marks only acked events sent and nothing for that account reaches Kafka until
+the retry; 16 writers, 3 relays and 5% random failures leave every account's stream complete and in order;
+with no failures, each event arrives exactly once per account. The older `KafkaPublisherTest` is unchanged.
+
+> "Batch per transaction, send all, wait once, one UPDATE; chain per key so a failure can't be overtaken."
