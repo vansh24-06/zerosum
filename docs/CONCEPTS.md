@@ -142,8 +142,8 @@ retries with the same key. The first statement inserts the key (`ON CONFLICT DO 
 concurrent duplicate waits on the primary key, then returns the original transfer. Same key with
 a different body is a 422. The key commits with the money, so a failed transfer releases it.
 
-**Scope.** Keys are global (there is no login yet), and the raw `/ledger-transactions` API is
-trusted: it has no overdraft check. Both need access control before real use.
+**Scope.** Keys are global, not per user, and the raw `/ledger-transactions` API has no overdraft check.
+Hardening 1 made that API admin-only; keys are still global (see the README's known limits).
 
 > "I lock accounts in id order, then check the balance, then post. The idempotency key commits in the same transaction, so a retry can never move money twice."
 ---
@@ -189,9 +189,9 @@ same transaction as its own work. A duplicate hits the primary key and is skippe
 *effect* happen once. It only covers work in that transaction: an email or HTTP call still needs an
 idempotency key on the other side.
 
-**Parallel publishers and order.** `FOR UPDATE SKIP LOCKED` lets publishers take different rows. An
-event waits while an earlier one for the same transfer is unsent, so order holds per transfer,
-not across transfers. One stuck event blocks only its own transfer.
+**Parallel publishers and order.** `FOR UPDATE SKIP LOCKED` lets publishers take different rows. In
+Phase 4 an event waited while an earlier one for the same *transfer* was unsent; Hardening 4 widened
+this to the same *account*, for Kafka's per-account streams.
 
 **Retries.** A failed publish backs off (1s, 2s, 4s... about a minute) and never gives up. Watch for
 old unsent rows with a growing `attempts` count.
@@ -202,8 +202,8 @@ and after delivery. They check that the event is redelivered but processed once.
 **Trade-offs.** The row lock is held while publishing, so a slow broker ties up a connection. Sent
 rows are kept; a real system would archive them. Polling adds up to a second of delay.
 
-**Kafka later.** Add an `EventPublisher` that sends with the transfer id as the key and waits for the
-ack. The consumer keeps the same `processed_events` check, because Kafka can redeliver too.
+**Kafka.** Added in Hardening 4: an `EventPublisher` that sends keyed by account and waits for the
+ack. Consumers still deduplicate on the event id, because Kafka can redeliver too.
 
 > "I write the event in the same transaction as the state change, publish at least once, and deduplicate in the consumer, so the effect happens exactly once."
 
@@ -256,3 +256,151 @@ Payer and payee are not compared, and a payment in the next day's file shows up 
 day is loaded into memory; large volumes would be compared in SQL from a staging table.
 
 > "Reconciliation matches two independent records by reference, classifies every difference, and replaces a day's results atomically, so it can be rerun any time without duplicates."
+
+---
+
+## Hardening 1: login and authorization
+
+**Authentication vs authorization.** Authentication is *who are you* (a valid token: otherwise **401**).
+Authorization is *what may you do* (your account, your role: otherwise **403**).
+
+**Passwords: BCrypt.** Only a hash is stored. BCrypt is deliberately slow (about 0.1s per check) and salts
+every password, so a stolen `users` table is expensive to crack and identical passwords hash differently.
+Login answers "invalid username or password" for both cases, and checks a dummy hash when the user doesn't
+exist, so timing doesn't reveal which usernames are real.
+
+**JWT.** `header.claims.signature`, each part base64. Anyone can *read* the claims (`sub` = user id,
+`roles`, `exp`); only the holder of the HMAC secret can *sign* them. So every request is verified without a
+database lookup. The cost: a token can't be revoked early, hence the 15-minute lifetime. The decoder pins
+HS256 and checks the issuer, so `alg: none` or a token signed with another key is a 401.
+
+**Spring Security's filter chain.** Filters run before any controller: the bearer-token filter validates
+the JWT, then URL rules decide (`/ledger-transactions` needs `ROLE_ADMIN`). Rules that depend on *data*
+("is this your account?") live in `AccessGuard`, called by controllers. Services stay security-free, so
+jobs and tests can call them directly.
+
+**Ownership can't drift.** The owner is checked before the transfer's transaction begins, which is only
+safe because it never changes: a trigger refuses any update to `owner_user_id`.
+
+**No secret in the repo.** The signing key comes from `LEDGER_JWT_SECRET`; without it the app refuses to
+start rather than run with a guessable key. Tests use their own key in `src/test/resources/config/`.
+
+> "Tokens prove who you are; roles and ownership decide what you may touch. Spending is allowed only from accounts you own, and the database won't let ownership change underneath that check."
+
+---
+
+## Hardening 2: hold expiry
+
+**Problem.** A hold parks the payer's money in flight. If nobody completes or fails it, the money is stuck.
+
+**Fix.** Each hold gets `hold_expires_at`. A `@Scheduled` job finds expired `PENDING` holds and fails them
+with reason `hold expired`: a *new* ledger transaction refunds the payer and a *new* event records it. The
+hold's original entries stay. Completing an expired hold is refused even before the job runs, so the
+deadline doesn't depend on job timing.
+
+**One release, many jobs.** The job's list may be stale; each hold is re-checked under its row lock in its
+own transaction. Two app instances running the job at once release each hold exactly once.
+
+**Testable time.** Code asks an injected `Clock` bean instead of `Instant.now()`. The test swaps in a
+`MutableClock` (via `@Primary`) and moves it past the deadline: no sleeping, no flakiness.
+
+**A bug the test caught.** Java's clock has nanosecond digits; Postgres keeps microseconds and *rounds*.
+The stored deadline came out slightly later than the computed one, so a hold checked exactly at its
+deadline looked unexpired. Deadlines are now truncated to microseconds before saving.
+
+> "Expiry is just another state transition, written as new entries, so the audit trail shows exactly when and why the money came back."
+
+---
+
+## Hardening 3: proving lock order
+
+**Claim.** Every path locks accounts in id order (transfers, completes, fails, reversals, expiry), so two
+transactions can never each hold a lock the other needs.
+
+**Proof.** Postgres detects real deadlocks (after `deadlock_timeout`, 1s) and aborts one transaction with
+SQLSTATE `40P01`, which reaches Java as an exception. The test runs 32 threads of A→B against B→A, plus a
+mix of every operation around a 3-account ring, and requires zero unexpected exceptions and exact balances.
+
+**Does the test have teeth?** A control test locks in caller order and *does* see `40P01`. And a deliberate
+mutation (lock payer, then payee) makes the main test fail with "deadlock detected".
+
+> "A concurrency test is only convincing if you've seen it fail: I break the lock order on purpose and the test catches the deadlock."
+
+---
+
+## Hardening 4: Kafka publisher
+
+**Partitions and keys.** A Kafka topic is split into partitions; order is guaranteed *within* a partition.
+Records with the same key always go to the same partition. Each event is published once per wallet it
+touches (payer and payee), keyed by account id, so each account's history is one ordered stream.
+
+**Ack before "sent".** The producer uses `acks=all` (every in-sync replica has the record) and is
+idempotent (its own retries can't duplicate or reorder). The relay marks the outbox row sent only after
+both records are acknowledged. A timeout or error leaves it unsent for retry: at-least-once. A crash between
+ack and "sent" publishes again, so consumers deduplicate on the `eventId` header.
+
+**Per-account order needs per-account locks.** The relay holds back an event while an *older unsent* event
+touches either of its accounts. That only matches real order if outbox ids follow commit order per account,
+which is true because every transaction that writes an event holds both accounts' row locks (complete and
+fail were changed to lock them too).
+
+**Proof.** 16 writers and 3 publishers at once against real Kafka; every account's stream must contain
+exactly its outbox events, never going backwards. Pausing the broker leaves rows unsent. Switching the
+relay back to per-transfer ordering makes the test fail.
+
+> "Keyed by account, acked before marked sent, deduplicated by event id: complete, ordered per account, at least once."
+
+---
+
+## Phase 6: packaging and proof
+
+**Docker image, container, layer.** An *image* is a read-only filesystem snapshot plus a start command; a
+*container* is a running instance of it. A Dockerfile builds the image step by step, and each step is a
+cached *layer*: if a step's inputs haven't changed, Docker reuses it. That's why `pom.xml` is copied and
+dependencies downloaded *before* the source code: editing Java doesn't re-download Maven Central.
+
+**Multi-stage build.** Stage 1 (`eclipse-temurin:21-jdk`) has the compiler and Maven and builds the jar.
+Stage 2 (`21-jre-alpine`) gets only the result. The shipped image has no compiler, no Maven, no sources:
+smaller, and less for an attacker to use. Spring Boot's *layered* jar splits dependencies from our own
+classes, so a code change re-ships only the small last layer.
+
+**Non-root.** By default a container runs as root. Ours runs as uid 10001, `/app` is owned by root (the app
+can't rewrite its own code), and only `/app/settlement-files` is writable.
+
+**HEALTHCHECK.** Docker runs a command every 10s; here it asks `/actuator/health`, which is `UP` only when
+the database answers. `docker ps` shows `healthy`, and Compose can wait for it. The entrypoint uses the
+*exec form* (`["java", ...]`), so Java is PID 1 and receives `docker stop`'s SIGTERM for a graceful shutdown.
+
+**Compose.** One file describes the app, Postgres and Kafka, their network (services reach each other by
+name: `postgres:5432`, `kafka:9092`) and volumes (data that survives `down`; `down -v` deletes it).
+`depends_on: condition: service_healthy` starts the app only once both dependencies pass their
+healthchecks, not merely once their containers exist. `up --wait` returns when everything is healthy.
+
+**Secrets.** Compose reads `.env` automatically and substitutes `${VARS}`. `.env` is gitignored and
+`.dockerignore`d; `.env.example` documents what to set. `${VAR:?message}` refuses to start without a value,
+so a missing JWT secret is an error, not an empty key.
+
+**CI (GitHub Actions).** A *workflow* (YAML in `.github/workflows/`) runs *jobs* on GitHub's machines on
+every push and pull request. `setup-java` installs JDK 21 and caches `~/.m2` keyed on `pom.xml`. The runner
+has Docker, so Testcontainers works exactly as locally. Test reports are uploaded as an *artifact* even
+when tests fail (`if: always()`), because that's when you need them. A second job proves the image builds.
+
+**Load testing with k6.** Why k6 rather than Gatling: it runs from a Docker image with nothing to install
+and nothing added to the Maven build; the script is plain JavaScript; and *thresholds* (p95 < 500 ms, 0%
+errors) and *checks* make the run pass or fail on its own, like a test. Gatling is a fine choice for a
+JVM-only team and its reports are richer; k6 was the smaller step here.
+
+**Virtual users, throughput, percentiles.** A VU is a simulated client looping over a scenario.
+*Throughput* is completed requests per second. *p95 latency* is the time 95% of requests beat: averages
+hide the slow tail that users actually notice, percentiles show it.
+
+**What the load test proves.** Not just speed: afterwards, the sum of all balances is unchanged, no
+balance is negative, every transaction balances, no idempotency key moved money twice, and Kafka holds
+every event. Contention is deliberate: one *hot* wallet that everyone pays (all lock one row), and shared
+idempotency keys resent concurrently.
+
+**What it found.** The API wrote about 600 transfers/s, but the outbox relay publishes about 99 events/s
+(one per transaction, waiting for each ack), so under sustained load events reach Kafka minutes late. Nothing
+is lost; it's a throughput limit. Next step: batch several events per transaction and run several relays.
+
+> "I package it as a non-root multi-stage image, run the full stack with healthchecks gating startup, prove every push in CI against real Postgres and Kafka, and load test it with assertions on the money, not just the latency."
