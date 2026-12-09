@@ -1,6 +1,7 @@
 package com.zerosum.ledger.transfer;
 
 import com.jayway.jsonpath.JsonPath;
+import com.zerosum.ledger.ApiAuth;
 import com.zerosum.ledger.TestcontainersConfiguration;
 import com.zerosum.ledger.account.Account;
 import com.zerosum.ledger.account.AccountRepository;
@@ -22,6 +23,7 @@ import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.test.web.servlet.request.RequestPostProcessor;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -56,6 +58,7 @@ class Phase3LifecycleTest {
     @Autowired MockMvc mvc;
 
     Account alice, bob, inFlight;
+    RequestPostProcessor admin;
     long inFlightBefore;
 
     @BeforeEach
@@ -226,32 +229,40 @@ class Phase3LifecycleTest {
                 .hasMessageContaining("has no event");
     }
 
+    /** The payer's owner starts the transfer; an admin settles it. */
     @Test
     void httpLifecycle() throws Exception {
-        String json = mvc.perform(post("/transfers").header("Idempotency-Key", UUID.randomUUID().toString())
+        ApiAuth.TestUser payer = ApiAuth.newUser(mvc);
+        long wallet = accounts.open("payer:" + payer.username(), "Payer", AccountType.LIABILITY, payer.id()).id();
+        journal.post("move", List.of(debit(alice.id(), 400), credit(wallet, 400)));
+        admin = ApiAuth.admin(mvc);
+
+        String json = mvc.perform(post("/transfers").with(payer.bearer())
+                        .header("Idempotency-Key", UUID.randomUUID().toString())
                         .contentType(MediaType.APPLICATION_JSON).content("""
                                 {"fromAccountId": %d, "toAccountId": %d, "amountPaise": 400,
-                                 "description": "pay", "hold": true}""".formatted(alice.id(), bob.id())))
+                                 "description": "pay", "hold": true}""".formatted(wallet, bob.id())))
                 .andExpect(status().isCreated()).andExpect(jsonPath("$.status").value("PENDING"))
                 .andReturn().getResponse().getContentAsString();
         long id = ((Number) JsonPath.read(json, "$.id")).longValue();
         String reason = "{\"reason\": \"refund\"}";
 
         reverse(id, reason).andExpect(status().isConflict());
-        mvc.perform(post("/transfers/{id}/complete", id)).andExpect(status().isOk())
+        mvc.perform(post("/transfers/{id}/complete", id).with(admin)).andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("COMPLETED"));
-        mvc.perform(post("/transfers/{id}/fail", id).contentType(MediaType.APPLICATION_JSON).content(reason))
+        mvc.perform(post("/transfers/{id}/fail", id).with(admin).contentType(MediaType.APPLICATION_JSON).content(reason))
                 .andExpect(status().isConflict());
         reverse(id, "{\"reason\": \" \"}").andExpect(status().isBadRequest());
         reverse(id, reason).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("REVERSED"));
-        mvc.perform(get("/transfers/{id}/events", id)).andExpect(jsonPath("$.length()").value(3))
+        mvc.perform(get("/transfers/{id}/events", id).with(payer.bearer())).andExpect(jsonPath("$.length()").value(3))
                 .andExpect(jsonPath("$[2].reason").value("refund"));
         reverse(987_654_321L, reason).andExpect(status().isNotFound());
-        mvc.perform(get("/transfers/{id}/events", 987_654_321L)).andExpect(status().isNotFound());
+        mvc.perform(get("/transfers/{id}/events", 987_654_321L).with(admin)).andExpect(status().isNotFound());
     }
 
     private ResultActions reverse(long id, String body) throws Exception {
-        return mvc.perform(post("/transfers/{id}/reverse", id).contentType(MediaType.APPLICATION_JSON).content(body));
+        return mvc.perform(post("/transfers/{id}/reverse", id).with(admin)
+                .contentType(MediaType.APPLICATION_JSON).content(body));
     }
 
     private Transfer start(boolean hold) {

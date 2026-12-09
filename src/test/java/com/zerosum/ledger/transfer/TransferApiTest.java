@@ -1,5 +1,6 @@
 package com.zerosum.ledger.transfer;
 
+import com.zerosum.ledger.ApiAuth;
 import com.zerosum.ledger.TestcontainersConfiguration;
 import com.zerosum.ledger.account.AccountService;
 import com.zerosum.ledger.common.AccountType;
@@ -35,14 +36,17 @@ class TransferApiTest {
     @Autowired JournalService journal;
 
     long alice, bob;
+    ApiAuth.TestUser aliceUser, bobUser;
     String key;
 
     @BeforeEach
-    void setUp() {
+    void setUp() throws Exception {
         key = UUID.randomUUID().toString();
+        aliceUser = ApiAuth.newUser(mvc);
+        bobUser = ApiAuth.newUser(mvc);
         long cash = accounts.open("cash:" + key, "Cash", AccountType.ASSET).id();
-        alice = accounts.open("alice:" + key, "Alice", AccountType.LIABILITY).id();
-        bob = accounts.open("bob:" + key, "Bob", AccountType.LIABILITY).id();
+        alice = accounts.open("alice:" + key, "Alice", AccountType.LIABILITY, aliceUser.id()).id();
+        bob = accounts.open("bob:" + key, "Bob", AccountType.LIABILITY, bobUser.id()).id();
         journal.post("top-up", List.of(debit(cash, 1_000), credit(alice, 1_000)));
     }
 
@@ -57,9 +61,9 @@ class TransferApiTest {
         send(key, 500).andExpect(status().isUnprocessableContent());
 
         long id = ((Number) com.jayway.jsonpath.JsonPath.read(body, "$.id")).longValue();
-        mvc.perform(get("/transfers/{id}", id)).andExpect(status().isOk())
+        mvc.perform(get("/transfers/{id}", id).with(aliceUser.bearer())).andExpect(status().isOk())
                 .andExpect(jsonPath("$.idempotencyKey").value(key));
-        mvc.perform(get("/accounts/{id}/balance", bob)).andExpect(jsonPath("$.balancePaise").value(400));
+        mvc.perform(get("/accounts/{id}/balance", bob).with(bobUser.bearer())).andExpect(jsonPath("$.balancePaise").value(400));
     }
 
     @Test
@@ -70,7 +74,8 @@ class TransferApiTest {
 
     @Test
     void badRequestsAre400() throws Exception {
-        mvc.perform(post("/transfers").contentType(MediaType.APPLICATION_JSON).content(body(100)))
+        mvc.perform(post("/transfers").with(aliceUser.bearer()).contentType(MediaType.APPLICATION_JSON)
+                        .content(body(100)))
                 .andExpect(status().isBadRequest());
         send(" ", 100).andExpect(status().isBadRequest());
         send("k".repeat(256), 100).andExpect(status().isBadRequest());
@@ -79,11 +84,11 @@ class TransferApiTest {
 
     @Test
     void unknownTransferIs404() throws Exception {
-        mvc.perform(get("/transfers/{id}", 987_654_321L)).andExpect(status().isNotFound());
+        mvc.perform(get("/transfers/{id}", 987_654_321L).with(aliceUser.bearer())).andExpect(status().isNotFound());
     }
 
     private ResultActions send(String idempotencyKey, long paise) throws Exception {
-        return mvc.perform(post("/transfers").header("Idempotency-Key", idempotencyKey)
+        return mvc.perform(post("/transfers").with(aliceUser.bearer()).header("Idempotency-Key", idempotencyKey)
                 .contentType(MediaType.APPLICATION_JSON).content(body(paise)));
     }
 

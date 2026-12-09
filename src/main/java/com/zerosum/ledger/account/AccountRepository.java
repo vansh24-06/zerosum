@@ -24,6 +24,7 @@ public class AccountRepository {
             rs.getString("name"),
             AccountType.valueOf(rs.getString("type")),
             rs.getString("currency"),
+            rs.getObject("owner_user_id", Long.class),
             rs.getObject("created_at", OffsetDateTime.class));
 
     private final JdbcClient jdbc;
@@ -32,28 +33,29 @@ public class AccountRepository {
         this.jdbc = jdbc;
     }
 
-    public Account insert(String code, String name, AccountType type) {
+    public Account insert(String code, String name, AccountType type, Long ownerUserId) {
         return jdbc.sql("""
-                        INSERT INTO accounts (code, name, type)
-                        VALUES (:code, :name, :type)
-                        RETURNING id, code, name, type, currency, created_at
+                        INSERT INTO accounts (code, name, type, owner_user_id)
+                        VALUES (:code, :name, :type, :owner)
+                        RETURNING id, code, name, type, currency, owner_user_id, created_at
                         """)
                 .param("code", code)
                 .param("name", name)
                 .param("type", type.name())
+                .param("owner", ownerUserId)
                 .query(ROW_MAPPER)
                 .single();
     }
 
     public Optional<Account> findById(long id) {
-        return jdbc.sql("SELECT id, code, name, type, currency, created_at FROM accounts WHERE id = :id")
+        return jdbc.sql("SELECT id, code, name, type, currency, owner_user_id, created_at FROM accounts WHERE id = :id")
                 .param("id", id)
                 .query(ROW_MAPPER)
                 .optional();
     }
 
     public Optional<Account> findByCode(String code) {
-        return jdbc.sql("SELECT id, code, name, type, currency, created_at FROM accounts WHERE code = :code")
+        return jdbc.sql("SELECT id, code, name, type, currency, owner_user_id, created_at FROM accounts WHERE code = :code")
                 .param("code", code)
                 .query(ROW_MAPPER)
                 .optional();
@@ -65,7 +67,7 @@ public class AccountRepository {
      */
     public List<Account> lockInIdOrder(Collection<Long> ids) {
         return jdbc.sql("""
-                        SELECT id, code, name, type, currency, created_at
+                        SELECT id, code, name, type, currency, owner_user_id, created_at
                           FROM accounts
                          WHERE id IN (:ids)
                          ORDER BY id

@@ -1,13 +1,15 @@
 package com.zerosum.ledger.journal;
 
-import com.zerosum.ledger.account.AccountService;
 import com.zerosum.ledger.common.Direction;
+import com.zerosum.ledger.security.AccessGuard;
+import com.zerosum.ledger.security.Caller;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Positive;
 import org.springframework.http.HttpStatus;
+import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
@@ -15,16 +17,17 @@ import java.util.List;
 /**
  * Low-level, trusted posting API (top-ups, fees, adjustments): no overdraft check or idempotency.
  * Customer payments go through /transfers, which adds both on top of {@link JournalService}.
+ * Posting is admin-only (see SecurityConfig); statements are for the account's owner or an admin.
  */
 @RestController
 public class JournalController {
 
     private final JournalService journal;
-    private final AccountService accounts;
+    private final AccessGuard guard;
 
-    public JournalController(JournalService journal, AccountService accounts) {
+    public JournalController(JournalService journal, AccessGuard guard) {
         this.journal = journal;
-        this.accounts = accounts;
+        this.guard = guard;
     }
 
     public record LineRequest(@NotNull Long accountId, @NotNull Direction direction, @Positive long amountPaise) {
@@ -43,8 +46,8 @@ public class JournalController {
     }
 
     @GetMapping("/accounts/{id}/entries")
-    public List<LedgerTransaction.Entry> entries(@PathVariable long id) {
-        accounts.get(id); // 404 if the account doesn't exist
+    public List<LedgerTransaction.Entry> entries(@PathVariable long id, Authentication auth) {
+        guard.requireCanRead(Caller.of(auth), id); // 404 if the account doesn't exist
         return journal.entriesForAccount(id);
     }
 }

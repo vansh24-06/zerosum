@@ -1,0 +1,8 @@
+# Test-only settings. Spring Boot reads classpath:/config/application.yaml AFTER classpath:/application.yaml
+# and lets it win, so these override the main file without replacing it. Not used in production.
+ledger:
+  security:
+    jwt-secret: ZYZeYBnk2Dpvj+p8xeTFrwoNQ/dqwzBdz5UhTsdFM78=
+    bootstrap-admin:
+      username: admin
+      password: admin-test-password

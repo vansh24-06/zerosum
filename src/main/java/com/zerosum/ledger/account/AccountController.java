@@ -2,11 +2,14 @@ package com.zerosum.ledger.account;
 
 import com.zerosum.ledger.common.AccountType;
 import com.zerosum.ledger.common.Paise;
+import com.zerosum.ledger.security.AccessGuard;
+import com.zerosum.ledger.security.Caller;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
 import org.springframework.http.HttpStatus;
+import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 
 @RestController
@@ -14,14 +17,18 @@ import org.springframework.web.bind.annotation.*;
 public class AccountController {
 
     private final AccountService service;
+    private final AccessGuard guard;
 
-    public AccountController(AccountService service) {
+    public AccountController(AccountService service, AccessGuard guard) {
         this.service = service;
+        this.guard = guard;
     }
 
+    /** {@code ownerUserId} is optional: users get their own id; admins may name any user, or none. */
     public record OpenAccountRequest(@NotBlank @Size(max = 100) String code,
                                      @NotBlank @Size(max = 200) String name,
-                                     @NotNull AccountType type) {
+                                     @NotNull AccountType type,
+                                     Long ownerUserId) {
     }
 
     public record BalanceResponse(long accountId, long balancePaise, String display, String currency) {
@@ -29,17 +36,21 @@ public class AccountController {
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
-    public Account open(@Valid @RequestBody OpenAccountRequest req) {
-        return service.open(req.code(), req.name(), req.type());
+    public Account open(@Valid @RequestBody OpenAccountRequest req, Authentication auth) {
+        Long owner = guard.ownerForNewAccount(Caller.of(auth), req.type(), req.ownerUserId());
+        return service.open(req.code(), req.name(), req.type(), owner);
     }
 
+    // "Authentication auth" as a parameter: Spring MVC passes in the logged-in user from Spring Security.
     @GetMapping("/{id}")
-    public Account get(@PathVariable long id) {
+    public Account get(@PathVariable long id, Authentication auth) {
+        guard.requireCanRead(Caller.of(auth), id);
         return service.get(id);
     }
 
     @GetMapping("/{id}/balance")
-    public BalanceResponse balance(@PathVariable long id) {
+    public BalanceResponse balance(@PathVariable long id, Authentication auth) {
+        guard.requireCanRead(Caller.of(auth), id);
         AccountService.Balance b = service.balanceOf(id);
         return new BalanceResponse(b.accountId(), b.balancePaise(), Paise.format(b.balancePaise()), b.currency());
     }

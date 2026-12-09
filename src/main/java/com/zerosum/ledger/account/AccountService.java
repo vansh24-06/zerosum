@@ -5,6 +5,8 @@ import com.zerosum.ledger.common.NotFoundException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.Optional;
+
 @Service
 public class AccountService {
 
@@ -14,15 +16,26 @@ public class AccountService {
         this.accounts = accounts;
     }
 
+    /** A system account (cash, fees...): no owner, so only admins can use it. */
     @Transactional
     public Account open(String code, String name, AccountType type) {
-        return accounts.insert(code, name, type);
+        return open(code, name, type, null);
+    }
+
+    @Transactional
+    public Account open(String code, String name, AccountType type, Long ownerUserId) {
+        return accounts.insert(code, name, type, ownerUserId);
     }
 
     @Transactional(readOnly = true)
     public Account get(long id) {
         return accounts.findById(id)
                 .orElseThrow(() -> new NotFoundException("Account " + id + " not found"));
+    }
+
+    @Transactional(readOnly = true)
+    public Optional<Account> find(long id) {
+        return accounts.findById(id);
     }
 
     /** Balance in paise, in the account's normal sense (see {@link AccountType}). */

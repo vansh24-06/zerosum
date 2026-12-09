@@ -1,5 +1,6 @@
 package com.zerosum.ledger.reconciliation;
 
+import com.zerosum.ledger.ApiAuth;
 import com.zerosum.ledger.TestcontainersConfiguration;
 import com.zerosum.ledger.account.Account;
 import com.zerosum.ledger.account.AccountService;
@@ -371,17 +372,18 @@ class Phase5ReconciliationTest {
         long a = pay(100);
         pay(200);
         String url = "/reconciliations/" + day;
-        mvc.perform(get(url)).andExpect(status().isNotFound());
-        mvc.perform(post(url)).andExpect(status().isNotFound()); // no file yet
-        mvc.perform(post(url + "/simulated-file").param("wrongAmounts", "1")).andExpect(status().isOk())
+        var admin = ApiAuth.admin(mvc);
+        mvc.perform(get(url).with(admin)).andExpect(status().isNotFound());
+        mvc.perform(post(url).with(admin)).andExpect(status().isNotFound()); // no file yet
+        mvc.perform(post(url + "/simulated-file").param("wrongAmounts", "1").with(admin)).andExpect(status().isOk())
                 .andExpect(jsonPath("$.wrongAmounts.length()").value(1));
-        mvc.perform(post(url)).andExpect(status().isOk())
+        mvc.perform(post(url).with(admin)).andExpect(status().isOk())
                 .andExpect(jsonPath("$.matches.length()").value(1))
                 .andExpect(jsonPath("$.exceptions[0].type").value("AMOUNT_MISMATCH"));
-        mvc.perform(get(url)).andExpect(status().isOk()).andExpect(jsonPath("$.runCount").value(1));
+        mvc.perform(get(url).with(admin)).andExpect(status().isOk()).andExpect(jsonPath("$.runCount").value(1));
         file(payment(a) + ",not-a-number");
-        mvc.perform(post(url)).andExpect(status().isUnprocessableContent());
-        mvc.perform(get("/reconciliations/not-a-date")).andExpect(status().isBadRequest());
+        mvc.perform(post(url).with(admin)).andExpect(status().isUnprocessableContent());
+        mvc.perform(get("/reconciliations/not-a-date").with(admin)).andExpect(status().isBadRequest());
     }
 
     // ---- helpers ----

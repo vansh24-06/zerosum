@@ -18,3 +18,15 @@ management:
     web:
       exposure:
         include: health,info
+
+ledger:
+  security:
+    # Base64 HMAC key (32+ bytes) that signs login tokens. No default on purpose: the app refuses to
+    # start without one. Generate with: openssl rand -base64 32
+    jwt-secret: ${LEDGER_JWT_SECRET:}
+    token-ttl: 15m
+    # Optional first admin, created at startup if missing. Admins post raw entries, settle transfers
+    # and run reconciliation; sign-ups are always plain users.
+    bootstrap-admin:
+      username: ${LEDGER_ADMIN_USERNAME:}
+      password: ${LEDGER_ADMIN_PASSWORD:}
