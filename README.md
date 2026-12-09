@@ -1,5 +1,7 @@
 # Zerosum
 
+[![CI](https://github.com/vansh24-06/zerosum/actions/workflows/ci.yml/badge.svg)](https://github.com/vansh24-06/zerosum/actions/workflows/ci.yml)
+
 A double-entry payments ledger (a mini UPI-style backend) built with Java 21, Spring Boot 4 and PostgreSQL 16.
 The name is its core rule: in every transaction, debits minus credits sum to zero, and Postgres refuses any that don't.
 

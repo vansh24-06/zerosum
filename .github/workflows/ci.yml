@@ -1,0 +1,53 @@
+# Continuous integration: every push and pull request builds the app and runs the full test suite.
+# GitHub's ubuntu runners have Docker, so Testcontainers starts real Postgres and Kafka just like locally.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+# Read-only token: this workflow never writes to the repository.
+permissions:
+  contents: read
+
+# A newer push to the same branch cancels the run still going for the older one.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Build and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # Installs Temurin JDK 21 and caches ~/.m2 keyed on pom.xml, so dependencies download once.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      # `verify` compiles, runs every test (unit + Testcontainers) and packages the jar.
+      - name: Run the full test suite
+        run: ./mvnw -B -ntp verify
+
+      # Keep the JUnit XML/text reports even when tests fail: that's when you need them.
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: target/surefire-reports/
+          retention-days: 14
+
+  docker:
+    name: Docker image builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image
+        run: docker build -t zerosum:ci .
