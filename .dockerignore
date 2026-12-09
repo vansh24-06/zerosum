@@ -1,0 +1,13 @@
+# Keep the build context small and secret-free: only what the Dockerfile COPYs is needed.
+.git
+.github
+.idea
+.vscode
+*.iml
+target/
+settlement-files/
+loadtest/
+docs/
+# Never send local secrets to the Docker daemon.
+.env
+.env.*
