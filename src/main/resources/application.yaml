@@ -2,7 +2,8 @@ spring:
   application:
     name: zerosum
   datasource:
-    # Matches compose.yaml. Tests override this with a Testcontainers Postgres.
+    # For running the app outside Docker against the Compose Postgres. In Compose, and in tests
+    # (Testcontainers), these are overridden.
     url: jdbc:postgresql://localhost:5432/ledger
     username: ledger
     password: ledger
