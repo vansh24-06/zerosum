@@ -2,54 +2,198 @@
 
 [![CI](https://github.com/vansh24-06/zerosum/actions/workflows/ci.yml/badge.svg)](https://github.com/vansh24-06/zerosum/actions/workflows/ci.yml)
 
-A double-entry payments ledger (a mini UPI-style backend) built with Java 21, Spring Boot 4 and PostgreSQL 16.
+A double-entry payments ledger: a mini UPI-style backend in Java 21, Spring Boot 4, PostgreSQL 16 and Kafka.
 The name is its core rule: in every transaction, debits minus credits sum to zero, and Postgres refuses any that don't.
 
 - **Exact money:** integer paise, never floating point
-- **Append-only:** balances are the sum of entries; Postgres rejects edits and unbalanced postings
-- **Safe transfers:** idempotency keys, account locks and overdraft checks
-- **Lifecycle:** hold, complete, fail or reverse, with an audit trail
-- **Events:** transactional outbox, at-least-once delivery, duplicate-safe consumers
+- **Append-only:** balances are the sum of entries; Postgres rejects edits, deletes and unbalanced postings
+- **Safe transfers:** idempotency keys, account locks in a fixed order, overdraft checks
+- **Lifecycle:** hold, complete, fail, expire or reverse, with an audit trail
+- **Events:** transactional outbox to Kafka, at-least-once, in order per account
 - **Reconciliation:** daily check against a settlement file; mismatches become exceptions
+- **Access control:** JWT login; users spend only from wallets they own
 
-## Run
+A learning project, built phase by phase, each phase ending in a test that proves it.
 
-Needs JDK 21 and Docker.
+## Architecture
+
+```mermaid
+flowchart LR
+    client([Client / curl / k6])
+
+    subgraph app [Spring Boot app]
+        sec[Security filter<br/>JWT check, roles]
+        ctl[Controllers<br/>+ AccessGuard ownership]
+        svc[Services<br/>Transfer, Journal, Reconciliation]
+        relay[Outbox relay<br/>every 1s]
+        expiry[Hold expiry job<br/>every 30s]
+        recon[Reconciliation job<br/>02:00 IST]
+    end
+
+    subgraph pg [PostgreSQL 16]
+        ledger[(accounts<br/>ledger_entries<br/>transfers + events)]
+        outbox[(outbox)]
+    end
+
+    kafka[[Kafka<br/>zerosum.account-events<br/>key = account id]]
+    files[/settlement files/]
+
+    client -->|HTTP + Bearer token| sec --> ctl --> svc
+    svc -->|one transaction: entries + event + outbox row| ledger
+    svc --> outbox
+    relay -->|claim oldest due row| outbox
+    relay -->|send, wait for ack, then mark sent| kafka
+    expiry --> svc
+    recon --> files
+    recon --> ledger
+```
+
+Every money movement is one Postgres transaction that writes the balanced ledger entries, the transfer's
+new event, and an outbox row together. The relay later copies outbox rows to Kafka.
+
+## Run it
+
+Needs Docker. (For the tests: JDK 21 too.)
 
 ```bash
-./mvnw test                   # all tests, on a throwaway Postgres
-./mvnw spring-boot:test-run   # the app on localhost:8080, with its own Postgres
+cp .env.example .env                 # then set real values; .env is gitignored
+openssl rand -base64 32              # paste the output into LEDGER_JWT_SECRET in .env
+docker compose up -d --build --wait  # app on localhost:8080, plus Postgres and Kafka
+scripts/smoke.sh                     # end-to-end check with curl: login, transfer, retry, Kafka
+docker compose down                  # add -v to also delete the data volumes
 ```
+
+| Command | What it does |
+|---|---|
+| `./mvnw test` | All 96 tests, against throwaway Postgres and Kafka containers (Testcontainers) |
+| `./mvnw spring-boot:test-run` | The app on localhost:8080 with its own throwaway Postgres |
+| `loadtest/run.sh` | k6 load test against the Compose stack, then ledger invariants in Postgres |
+
+CI runs the full suite and builds the Docker image on every push and pull request.
 
 ## API
 
-| Method | Path | Purpose |
-|---|---|---|
-| POST | `/accounts` | Open an account |
-| GET | `/accounts/{id}` | Account details |
-| GET | `/accounts/{id}/balance` | Balance |
-| GET | `/accounts/{id}/entries` | Statement |
-| POST | `/ledger-transactions` | Raw balanced posting (trusted, no overdraft check) |
-| POST | `/transfers` | Transfer; needs `Idempotency-Key`; `"hold": true` starts it as pending |
-| POST | `/transfers/{id}/complete` | Pay out a held transfer |
-| POST | `/transfers/{id}/fail` | Refund a held transfer |
-| POST | `/transfers/{id}/reverse` | Reverse a completed transfer |
-| GET | `/transfers/{id}` | Transfer details and status |
-| GET | `/transfers/{id}/events` | Audit trail |
-| POST | `/reconciliations/{date}/simulated-file` | Write a fake settlement file, with chosen errors |
-| POST | `/reconciliations/{date}` | Reconcile a day; safe to rerun |
-| GET | `/reconciliations/{date}` | Matches and exceptions |
-| GET | `/actuator/health` | Health check |
+Every endpoint except register, login and health needs `Authorization: Bearer <token>`.
+No token or a bad one is **401**; a valid token without permission is **403**.
 
-A learning project: there is no authentication, so don't expose it publicly.
-Design notes are in [docs/CONCEPTS.md](docs/CONCEPTS.md).
+| Method | Path | Who | Purpose |
+|---|---|---|---|
+| POST | `/auth/register` | anyone | Sign up (always a plain user) |
+| POST | `/auth/login` | anyone | Get a 15-minute token |
+| POST | `/accounts` | user, admin | Open an account (users: own wallets only) |
+| GET | `/accounts/{id}`, `/{id}/balance`, `/{id}/entries` | owner, admin | Details, balance, statement |
+| POST | `/ledger-transactions` | admin | Raw balanced posting (top-ups, fees); no overdraft check |
+| POST | `/transfers` | payer's owner | Transfer; needs `Idempotency-Key`; `"hold": true` starts it as pending |
+| GET | `/transfers/{id}`, `/{id}/events` | payer, payee, admin | Status and audit trail |
+| POST | `/transfers/{id}/complete`, `/fail`, `/reverse` | admin | Settle a hold, refund it, or reverse a payment |
+| POST, GET | `/reconciliations/{date}` | admin | Reconcile a day (safe to rerun); read the result |
+| POST | `/reconciliations/{date}/simulated-file` | admin | Write a fake settlement file with chosen errors |
+| GET | `/actuator/health` | anyone | Health check |
+
+Errors are [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem-details JSON:
+400 bad input, 404 not found, 409 illegal state change, 422 insufficient funds or reused key.
+
+### A transfer, step by step
+
+```bash
+B=http://localhost:8080; J='Content-Type: application/json'
+
+# Sign up and log in (the token is in "accessToken")
+curl -s -X POST $B/auth/register -H "$J" -d '{"username":"alice","password":"correct-horse-1"}'
+TOKEN=$(curl -s -X POST $B/auth/login -H "$J" -d '{"username":"alice","password":"correct-horse-1"}' \
+  | sed 's/.*"accessToken":"\([^"]*\)".*/\1/')
+
+# The admin from .env logs in the same way
+ADMIN_TOKEN=$(curl -s -X POST $B/auth/login -H "$J" -d '{"username":"admin","password":"<LEDGER_ADMIN_PASSWORD>"}' \
+  | sed 's/.*"accessToken":"\([^"]*\)".*/\1/')
+
+# Open your wallet (a LIABILITY account: money the bank owes you). Ids below are examples:
+# use the "id" each call returns (here 1 = the bank's cash account, 2 = Alice, 3 = Bob).
+curl -s -X POST $B/accounts -H "$J" -H "Authorization: Bearer $TOKEN" \
+  -d '{"code":"wallet:alice","name":"Alice","type":"LIABILITY"}'
+
+# An admin tops it up: debit the bank's cash (asset), credit the wallet. Amounts are in paise.
+curl -s -X POST $B/ledger-transactions -H "$J" -H "Authorization: Bearer $ADMIN_TOKEN" -d '{
+  "description": "top-up",
+  "lines": [{"accountId": 1, "direction": "DEBIT",  "amountPaise": 50000},
+            {"accountId": 2, "direction": "CREDIT", "amountPaise": 50000}]}'
+
+# Pay Bob ₹123.45. Retrying with the same key returns the same transfer (200, Idempotency-Replayed: true).
+curl -s -X POST $B/transfers -H "$J" -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: 7f3c-dinner" \
+  -d '{"fromAccountId": 2, "toAccountId": 3, "amountPaise": 12345, "description": "dinner"}'
+
+curl -s $B/accounts/2/balance -H "Authorization: Bearer $TOKEN"
+# {"accountId":2,"balancePaise":37655,"display":"₹376.55","currency":"INR"}
+```
+
+`scripts/smoke.sh` runs this whole flow with assertions.
+
+## Design decisions
+
+**Double-entry.** Every movement is a transaction of two or more entries whose debits equal their credits,
+so money is moved, never created. Java checks this for a friendly 422, and a deferred Postgres trigger
+checks it again at commit, so even raw SQL can't break it.
+
+**Append-only.** Triggers reject `UPDATE`, `DELETE` and `TRUNCATE` on ledger entries, transfers and their
+events. Balances are never stored; they are always `SUM(entries)`. Mistakes are fixed by new reversing
+entries, so the history is the audit trail. A transfer's status is its latest event row.
+
+**Idempotency.** A client that times out retries with the same `Idempotency-Key`. The key is inserted in
+the same transaction as the money; a concurrent duplicate waits on the primary key, then gets the original
+transfer back. A failed transfer rolls back its key, so it can be retried.
+
+**Lock ordering.** A transfer locks both accounts with `SELECT ... FOR UPDATE ORDER BY id` *before* checking
+the balance (check-then-lock would allow a double spend). Every path locks in id order, so A→B and B→A can't
+deadlock. `LockOrderTest` proves it with 32 threads, and fails if the order is broken on purpose.
+
+**Transactional outbox.** The event is a row written in the same transaction as the change, so there's never
+an event without the change, or a change without its event. A relay publishes to Kafka, keyed by account,
+and marks the row sent only after the broker's ack: at-least-once, deduplicated by `eventId`. An event waits
+while an older one for either of its accounts is unsent, so each account's stream is in order.
+
+**JDBC, not JPA.** Every statement is hand-written SQL (`JdbcClient`). An ORM's automatic `UPDATE`s fight an
+append-only design, and the guarantees here live in exact SQL: locks, `RETURNING`, constraints.
+
+**Tests on real infrastructure.** Testcontainers starts real Postgres and Kafka, because the guarantees live
+in triggers, locks and broker acks that a mock can't prove.
+
+More detail, phase by phase: [docs/CONCEPTS.md](docs/CONCEPTS.md).
+
+## Load test
+
+k6, 60 s, 60 concurrent users on one laptop (app, Postgres, Kafka and k6 all on the same machine).
+Mixes transfers across 49 wallets, a hot wallet that everyone pays, and concurrent retries of shared
+idempotency keys. Full write-up: [loadtest/RESULTS.md](loadtest/RESULTS.md).
+
+| Throughput | p95 latency | Hot-account p95 | Errors |
+|---|---|---|---|
+| 608 transfers/s (716 req/s) | 183 ms | 200 ms | 0 |
+
+After the run: the sum of all balances was unchanged, no wallet was negative, debits equalled credits
+across the ledger, no idempotency key moved money twice, and Kafka held every event.
+
+## Known limits
+
+- **The Kafka relay lags under sustained load.** It publishes about 99 events/s (one per transaction, waiting
+  for each ack) while the API can write about 600/s; under the load test, events reached Kafka minutes
+  late. None are lost. Fix: batch per transaction, `linger.ms=0`, several relays.
+- **Idempotency keys are global**, not per user. Reusing another user's key returns 422, which reveals that
+  the key exists. Keys should be scoped to the caller.
+- **Tokens can't be revoked** before they expire (15 minutes). No refresh tokens, no login rate limiting.
+- **Single node.** Compose runs one Postgres and one Kafka broker (replication factor 1): no high availability.
+  The app serves plain HTTP; put TLS in front of it.
+- **Statements aren't paginated**: `/accounts/{id}/entries` returns every entry.
+- **INR only.** Sent outbox rows are kept, not archived. Holds created before hold expiry existed never expire.
+- **Simulated bank side**: the settlement file is generated, not received from a real bank.
 
 ## Roadmap
 
 - [x] 0-1. Setup and double-entry ledger
 - [x] 2. Safe transfers
 - [x] 3. Transfer state machine, reversals, audit trail
-- [x] 4. Transactional outbox → events (in-app publisher; Kafka optional later)
+- [x] 4. Transactional outbox → events
 - [x] 5. Daily reconciliation against a simulated settlement file
-- [ ] 6. Docker Compose, CI, load test
+- [x] Hardening: JWT auth and ownership, hold expiry, lock-order proof, Kafka publisher
+- [x] 6. Docker image, Compose stack, CI, load test
 - [ ] 7. Payment kill switch / cooling-off risk engine
+- [ ] Dashboard / UI
