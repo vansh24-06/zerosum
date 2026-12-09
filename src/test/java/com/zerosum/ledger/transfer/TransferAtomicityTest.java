@@ -42,7 +42,7 @@ class TransferAtomicityTest {
         journal.post("top-up", List.of(debit(cash.id(), 500), credit(alice.id(), 500)));
         long txnsBefore = count("ledger_transactions");
 
-        doThrow(new IllegalStateException("crash")).when(repository).insert(anyString(), any(), anyLong());
+        doThrow(new IllegalStateException("crash")).when(repository).insert(anyString(), any(), anyLong(), any());
         assertThatThrownBy(() -> transfers.transfer("crash-key",
                 new TransferCommand(alice.id(), bob.id(), 200, "payment"))).hasMessage("crash");
 

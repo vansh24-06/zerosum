@@ -13,10 +13,15 @@ import com.zerosum.ledger.journal.JournalService;
 import com.zerosum.ledger.journal.PostingLine;
 import com.zerosum.ledger.outbox.OutboxRepository;
 import com.zerosum.ledger.outbox.TransferChanged;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 
 /**
@@ -28,21 +33,28 @@ import java.util.List;
 public class TransferService {
 
     static final String IN_FLIGHT_CODE = "system:transfers-in-flight";
+    public static final String HOLD_EXPIRED = "hold expired";
 
     private final TransferRepository transfers;
     private final AccountRepository accountRows;
     private final AccountService accounts;
     private final JournalService journal;
     private final OutboxRepository outbox;
+    private final Clock clock;
+    private final Duration holdTtl;
 
+    // @Value injects one setting; Spring converts "15m" to a Duration.
     public TransferService(TransferRepository transfers, AccountRepository accountRows,
                            AccountService accounts, JournalService journal,
-                           OutboxRepository outbox) {
+                           OutboxRepository outbox, Clock clock,
+                           @Value("${ledger.transfers.hold-ttl:15m}") Duration holdTtl) {
         this.transfers = transfers;
         this.accountRows = accountRows;
         this.accounts = accounts;
         this.journal = journal;
         this.outbox = outbox;
+        this.clock = clock;
+        this.holdTtl = holdTtl;
     }
 
     /** @param replayed true if this key had already succeeded and no money moved this time */
@@ -51,7 +63,8 @@ public class TransferService {
 
     /**
      * Starts a transfer, at most once per idempotency key, never overdrawing. One-step transfers
-     * complete here; with {@code hold} the money is parked in flight until {@link #complete} or {@link #fail}.
+     * complete here; with {@code hold} the money is parked in flight until {@link #complete} or {@link #fail},
+     * or until the hold expires and {@link #expireHold} gives it back.
      */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public Result transfer(String idempotencyKey, TransferCommand cmd) {
@@ -79,13 +92,15 @@ public class TransferService {
 
         long destination = cmd.hold() ? inFlightId() : cmd.toAccountId();
         long txnId = move(cmd.description(), cmd.fromAccountId(), destination, cmd.amountPaise());
-        long id = transfers.insert(idempotencyKey, cmd, txnId);
+        // Postgres keeps microseconds and ROUNDS extra digits; truncate so the stored deadline is the real one.
+        Instant expiresAt = cmd.hold() ? clock.instant().plus(holdTtl).truncatedTo(ChronoUnit.MICROS) : null;
+        long id = transfers.insert(idempotencyKey, cmd, txnId, expiresAt);
         recordEvent(id, cmd, null, cmd.hold() ? TransferStatus.PENDING : TransferStatus.COMPLETED,
                 "created", txnId);
         return new Result(get(id), false);
     }
 
-    /** PENDING -> COMPLETED: held money goes to the payee. */
+    /** PENDING -> COMPLETED: held money goes to the payee. Refused once the hold has expired. */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public Transfer complete(long id) {
         return transition(id, TransferStatus.COMPLETED, "completed");
@@ -103,6 +118,24 @@ public class TransferService {
         return transition(id, TransferStatus.REVERSED, reason);
     }
 
+    /**
+     * PENDING -> FAILED with reason {@value #HOLD_EXPIRED}, if the hold's time is up. A new ledger
+     * transaction refunds the payer; nothing is deleted. Returns false (and changes nothing) if the
+     * transfer was settled meanwhile or isn't due: the caller's list may be stale, so re-check under the lock.
+     */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public boolean expireHold(long id) {
+        if (!transfers.lock(id)) {
+            return false;
+        }
+        Transfer t = get(id);
+        if (t.status() != TransferStatus.PENDING || !t.holdExpiredAt(clock.instant())) {
+            return false;
+        }
+        transition(id, TransferStatus.FAILED, HOLD_EXPIRED);
+        return true;
+    }
+
     /** Repeating a transition that already happened is a no-op, so clients can safely retry. */
     private Transfer transition(long id, TransferStatus target, String reason) {
         if (!transfers.lock(id)) {
@@ -115,6 +148,11 @@ public class TransferService {
         if (!t.status().canBecome(target)) {
             throw new IllegalTransitionException(
                     "Transfer %d is %s and cannot become %s".formatted(id, t.status(), target));
+        }
+        // The job may not have run yet; the deadline holds regardless.
+        if (target == TransferStatus.COMPLETED && t.holdExpiredAt(clock.instant())) {
+            throw new IllegalTransitionException(
+                    "Transfer %d's hold expired at %s".formatted(id, t.holdExpiresAt()));
         }
         String description = target + " transfer " + id;
         long txnId = switch (target) {

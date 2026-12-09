@@ -4,7 +4,9 @@ import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 
+import java.time.Instant;
 import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Optional;
 
@@ -22,7 +24,8 @@ public class TransferRepository {
             TransferStatus.valueOf(rs.getString("first_status")) == TransferStatus.PENDING,
             TransferStatus.valueOf(rs.getString("status")),
             rs.getLong("ledger_transaction_id"),
-            rs.getObject("created_at", OffsetDateTime.class));
+            rs.getObject("created_at", OffsetDateTime.class),
+            rs.getObject("hold_expires_at", OffsetDateTime.class));
 
     private static final RowMapper<TransferEvent> EVENT_MAPPER = (rs, rowNum) -> {
         String from = rs.getString("from_status");
@@ -61,12 +64,15 @@ public class TransferRepository {
                 .update() == 1;
     }
 
-    /** Returns the new transfer's id. The caller must add its first event before committing. */
-    public long insert(String key, TransferCommand cmd, long ledgerTransactionId) {
+    /**
+     * Returns the new transfer's id. The caller must add its first event before committing.
+     * {@code holdExpiresAt} is null for a one-step transfer.
+     */
+    public long insert(String key, TransferCommand cmd, long ledgerTransactionId, Instant holdExpiresAt) {
         return jdbc.sql("""
                         INSERT INTO transfers (idempotency_key, from_account_id, to_account_id, amount_paise,
-                                               description, ledger_transaction_id)
-                        VALUES (:key, :from, :to, :amount, :description, :txnId)
+                                               description, ledger_transaction_id, hold_expires_at)
+                        VALUES (:key, :from, :to, :amount, :description, :txnId, :expiresAt)
                         RETURNING id
                         """)
                 .param("key", key)
@@ -75,6 +81,8 @@ public class TransferRepository {
                 .param("amount", cmd.amountPaise())
                 .param("description", cmd.description())
                 .param("txnId", ledgerTransactionId)
+                .param("expiresAt",
+                        holdExpiresAt == null ? null : OffsetDateTime.ofInstant(holdExpiresAt, ZoneOffset.UTC))
                 .query(Long.class)
                 .single();
     }
@@ -119,6 +127,23 @@ public class TransferRepository {
                 .param("id", id)
                 .query(ROW_MAPPER)
                 .optional();
+    }
+
+    /** Holds that are still PENDING although their time is up, soonest first. Not locked: callers re-check. */
+    public List<Long> expiredHolds(Instant now, int limit) {
+        return jdbc.sql("""
+                        SELECT t.id
+                          FROM transfers t
+                         WHERE t.hold_expires_at <= :now
+                           AND (SELECT e.to_status FROM transfer_events e
+                                 WHERE e.transfer_id = t.id ORDER BY e.id DESC LIMIT 1) = 'PENDING'
+                         ORDER BY t.hold_expires_at, t.id
+                         LIMIT :limit
+                        """)
+                .param("now", OffsetDateTime.ofInstant(now, ZoneOffset.UTC))
+                .param("limit", limit)
+                .query(Long.class)
+                .list();
     }
 
     public List<TransferEvent> events(long transferId) {

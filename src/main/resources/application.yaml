@@ -20,6 +20,11 @@ management:
         include: health,info
 
 ledger:
+  transfers:
+    # An unsettled hold is released back to the payer after this long, by a job running every interval.
+    hold-ttl: 15m
+    hold-expiry:
+      interval: 30s
   security:
     # Base64 HMAC key (32+ bytes) that signs login tokens. No default on purpose: the app refuses to
     # start without one. Generate with: openssl rand -base64 32
