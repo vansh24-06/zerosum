@@ -6,7 +6,7 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.json.JsonMapper;
 
-import java.util.Optional;
+import java.util.List;
 import java.util.UUID;
 
 @Repository
@@ -37,36 +37,55 @@ public class OutboxRepository {
                 .update();
     }
 
-    /**
-     * Locks the oldest event that is due. SKIP LOCKED lets several publishers work in parallel;
-     * NOT EXISTS keeps each ACCOUNT's events in order by holding back any event while an older unsent one
-     * touches either of its accounts. (That also keeps one transfer's events in order: same accounts.)
-     */
-    public Optional<OutboxEvent> claimNext() {
-        return jdbc.sql("""
-                        SELECT o.id, o.event_id, o.transfer_id, o.event_type, o.payload,
-                               o.from_account_id, o.to_account_id
-                          FROM outbox o
-                         WHERE o.sent_at IS NULL
-                           AND o.next_attempt_at <= now()
-                           AND NOT EXISTS (SELECT 1 FROM outbox earlier
-                                            WHERE earlier.sent_at IS NULL
-                                              AND earlier.id < o.id
-                                              AND (earlier.from_account_id IN (o.from_account_id, o.to_account_id)
-                                                OR earlier.to_account_id IN (o.from_account_id, o.to_account_id)))
-                         ORDER BY o.id
-                         LIMIT 1
-                           FOR UPDATE OF o SKIP LOCKED
-                        """)
-                .query((rs, n) -> new OutboxEvent(rs.getLong("id"), rs.getObject("event_id", UUID.class),
-                        rs.getLong("transfer_id"), rs.getString("event_type"), rs.getString("payload"),
-                        rs.getLong("from_account_id"), rs.getLong("to_account_id")))
-                .optional();
+    /** A claimed row. {@code waits}: an older unsent event for one of its accounts is NOT in this batch. */
+    public record Claimed(OutboxEvent event, boolean waits) {
     }
 
-    public void markSent(long id) {
-        jdbc.sql("UPDATE outbox SET sent_at = now(), attempts = attempts + 1, last_error = NULL WHERE id = :id")
-                .param("id", id)
+    /**
+     * Locks up to {@code limit} of the oldest due events, in id order. SKIP LOCKED lets several relays run:
+     * each gets rows the others haven't locked. A row comes back with {@code waits = true} when an older
+     * unsent event for one of its accounts is outside this batch (locked by another relay, or backing off
+     * after a failure): publishing it now could overtake that event, so the caller must hold it back.
+     * Older events INSIDE the batch don't make it wait: the caller publishes the batch in order.
+     */
+    public List<Claimed> claimBatch(int limit) {
+        return jdbc.sql("""
+                        WITH batch AS (
+                            SELECT id FROM outbox
+                             WHERE sent_at IS NULL AND next_attempt_at <= now()
+                             ORDER BY id
+                             LIMIT :limit
+                               FOR UPDATE SKIP LOCKED
+                        )
+                        SELECT o.id, o.event_id, o.transfer_id, o.event_type, o.payload,
+                               o.from_account_id, o.to_account_id,
+                               EXISTS (SELECT 1 FROM outbox earlier
+                                        WHERE earlier.sent_at IS NULL
+                                          AND earlier.id < o.id
+                                          AND earlier.id NOT IN (SELECT id FROM batch)
+                                          AND (earlier.from_account_id IN (o.from_account_id, o.to_account_id)
+                                            OR earlier.to_account_id IN (o.from_account_id, o.to_account_id)))
+                                   AS waits
+                          FROM outbox o JOIN batch USING (id)
+                         ORDER BY o.id
+                        """)
+                .param("limit", limit)
+                .query((rs, n) -> new Claimed(new OutboxEvent(rs.getLong("id"), rs.getObject("event_id", UUID.class),
+                        rs.getLong("transfer_id"), rs.getString("event_type"), rs.getString("payload"),
+                        rs.getLong("from_account_id"), rs.getLong("to_account_id")), rs.getBoolean("waits")))
+                .list();
+    }
+
+    /** One UPDATE for the whole batch. */
+    public void markSent(List<Long> ids) {
+        if (ids.isEmpty()) {
+            return;
+        }
+        jdbc.sql("""
+                        UPDATE outbox SET sent_at = now(), attempts = attempts + 1, last_error = NULL
+                         WHERE id = ANY(:ids)
+                        """)
+                .param("ids", ids.toArray(Long[]::new))
                 .update();
     }
 

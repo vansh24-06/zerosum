@@ -17,6 +17,12 @@ spring:
       acks: all
       properties:
         enable.idempotence: true
+        # At most 5 unacknowledged requests per broker connection: the limit under which the idempotent
+        # producer still keeps each partition in order when it retries.
+        max.in.flight.requests.per.connection: 5
+        # Send as soon as possible. Kafka 4's default (5 ms) waits for more records to fill a batch; the
+        # relay hands over a whole batch at once, so the wait only added latency (half the old cost per event).
+        linger.ms: 0
         # send() blocks at most this long waiting for the broker; the producer gives up on a record
         # after delivery.timeout.ms. Both stay under ledger.events.kafka.ack-timeout, so a failure is
         # always reported by the producer itself.
@@ -35,6 +41,11 @@ management:
         include: health,info
 
 ledger:
+  outbox:
+    # The relay claims up to batch-size due events per transaction, sends them all, waits for the acks and
+    # marks them sent in one UPDATE. When the outbox is empty it sleeps poll-interval before looking again.
+    batch-size: 500
+    poll-interval: 1s
   events:
     # Where outbox events go: in-app (consumers in this process) or kafka.
     publisher: ${LEDGER_EVENTS_PUBLISHER:in-app}
