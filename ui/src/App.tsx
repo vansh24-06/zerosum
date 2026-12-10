@@ -1,7 +1,9 @@
-import { useEffect } from 'react'
+import { useEffect, type ReactNode } from 'react'
 import { useAuth } from './auth'
 import { LoginPage } from './pages/LoginPage'
-import { Link, useRouter } from './router'
+import { WalletPage } from './pages/WalletPage'
+import { WalletsPage } from './pages/WalletsPage'
+import { Link, matchPath, useRouter } from './router'
 
 export function App() {
   const { session, logout } = useAuth()
@@ -22,7 +24,9 @@ export function App() {
           Zerosum
         </Link>
         <nav>
-          <Link to="/">Wallets</Link>
+          <NavLink to="/" active={path === '/' || path.startsWith('/wallets')}>
+            Wallets
+          </NavLink>
         </nav>
         <span className="who">
           {session.username}
@@ -32,10 +36,26 @@ export function App() {
           Log out
         </button>
       </header>
-      <main className="page">
-        <h2>Welcome, {session.username}</h2>
-        <p>You are logged in.</p>
-      </main>
+      <main className="page">{route(path)}</main>
     </>
+  )
+}
+
+function route(path: string): ReactNode {
+  if (path === '/' || path === '/login') return <WalletsPage />
+  const wallet = matchPath('/wallets/:id', path)
+  if (wallet && /^\d+$/.test(wallet.id)) return <WalletPage id={Number(wallet.id)} />
+  return (
+    <p className="card empty">
+      Page not found. <Link to="/">Back to my wallets</Link>
+    </p>
+  )
+}
+
+function NavLink({ to, active, children }: { to: string; active: boolean; children: ReactNode }) {
+  return (
+    <Link to={to} aria-current={active ? 'page' : undefined}>
+      {children}
+    </Link>
   )
 }
