@@ -1,7 +1,8 @@
-# The whole stack on one machine: the app, Postgres and a single-node Kafka.
+# The whole stack on one machine: the UI (nginx), the app, Postgres and a single-node Kafka.
 #
 #   cp .env.example .env        # then put real secrets in .env (it is gitignored)
 #   docker compose up -d --build --wait
+#   open http://localhost:3000  # the UI; it reaches the API at /api, proxied by nginx to the app
 #   curl localhost:8080/actuator/health
 #
 # Compose reads .env automatically and substitutes ${VARS} below. ${VAR:?message} refuses to start
@@ -76,6 +77,18 @@ services:
     volumes:
       - settlement:/app/settlement-files
     # The image's HEALTHCHECK applies; `docker compose up --wait` waits for it.
+    restart: unless-stopped
+
+  ui:
+    # nginx serving the built React app and proxying /api/ to the app service (see ui/nginx.conf). The
+    # browser sees one origin, so no CORS is needed.
+    build: ./ui
+    image: zerosum-ui:latest
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "${UI_PORT:-3000}:80"
     restart: unless-stopped
 
 volumes:
