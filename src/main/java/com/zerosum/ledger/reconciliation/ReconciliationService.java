@@ -1,6 +1,7 @@
 package com.zerosum.ledger.reconciliation;
 
 import com.zerosum.ledger.common.NotFoundException;
+import com.zerosum.ledger.common.Page;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
@@ -45,6 +46,12 @@ public class ReconciliationService {
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public ReconciliationReport report(LocalDate date) {
         return get(date);
+    }
+
+    /** Reconciled days, newest first: the first item is the latest result. */
+    @Transactional(readOnly = true)
+    public Page<ReconciliationSummary, LocalDate> list(LocalDate cursor, int limit) {
+        return Page.of(repository.page(cursor, limit + 1), limit, ReconciliationSummary::businessDate);
     }
 
     private ReconciliationReport get(LocalDate date) {

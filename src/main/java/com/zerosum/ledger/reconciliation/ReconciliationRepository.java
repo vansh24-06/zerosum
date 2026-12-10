@@ -98,6 +98,30 @@ public class ReconciliationRepository {
         }
     }
 
+    /** Keyset page of reconciled days, newest first: days before {@code beforeDate} (all, if null). */
+    public List<ReconciliationSummary> page(LocalDate beforeDate, int limit) {
+        var query = jdbc.sql("""
+                        SELECT r.*,
+                               (SELECT COUNT(*) FROM reconciliation_matches m
+                                 WHERE m.business_date = r.business_date) AS match_count,
+                               (SELECT COUNT(*) FROM reconciliation_exceptions x
+                                 WHERE x.business_date = r.business_date) AS exception_count
+                          FROM reconciliation_runs r
+                         %s
+                         ORDER BY r.business_date DESC
+                         LIMIT :limit
+                        """.formatted(beforeDate == null ? "" : "WHERE r.business_date < :before"))
+                .param("limit", limit);
+        if (beforeDate != null) {
+            query = query.param("before", beforeDate);
+        }
+        return query.query((rs, n) -> new ReconciliationSummary(rs.getObject("business_date", LocalDate.class),
+                        rs.getString("file_name"), rs.getInt("ledger_count"), rs.getInt("file_count"),
+                        rs.getInt("match_count"), rs.getInt("exception_count"), rs.getInt("run_count"),
+                        rs.getObject("last_run_at", OffsetDateTime.class)))
+                .list();
+    }
+
     public Optional<ReconciliationReport> find(LocalDate date) {
         return jdbc.sql("SELECT * FROM reconciliation_runs WHERE business_date = :date")
                 .param("date", date)

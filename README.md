@@ -65,7 +65,7 @@ docker compose down                  # add -v to also delete the data volumes
 
 | Command | What it does |
 |---|---|
-| `./mvnw test` | All 115 tests, against throwaway Postgres and Kafka containers (Testcontainers) |
+| `./mvnw test` | All 119 tests, against throwaway Postgres and Kafka containers (Testcontainers) |
 | `./mvnw spring-boot:test-run` | The app on localhost:8080 with its own throwaway Postgres |
 | `loadtest/run.sh` | k6 load test against the Compose stack, then ledger invariants in Postgres |
 
@@ -89,6 +89,7 @@ No token or a bad one is **401**; a valid token without permission is **403**.
 | GET | `/transfers?accountId=&status=&limit=50&cursor=…` | user, admin | Transfers newest first: `{items, nextCursor}` (users: ones they pay or receive) |
 | GET | `/transfers/{id}`, `/{id}/events` | payer, payee, admin | Status and audit trail |
 | POST | `/transfers/{id}/complete`, `/fail`, `/reverse` | admin | Settle a hold, refund it, or reverse a payment |
+| GET | `/reconciliations?limit=50&cursor=…` | admin | Reconciled days, newest first, with match and exception counts: `{items, nextCursor}` (cursor is a date) |
 | POST, GET | `/reconciliations/{date}` | admin | Reconcile a day (safe to rerun); read the result |
 | POST | `/reconciliations/{date}/simulated-file` | admin | Write a fake settlement file with chosen errors |
 | GET | `/actuator/health` | anyone | Health check |
