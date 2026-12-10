@@ -55,4 +55,22 @@ public class JournalService {
     public List<LedgerTransaction.Entry> entriesForAccount(long accountId) {
         return journal.entriesForAccount(accountId);
     }
+
+    /** A page of a statement. {@code nextCursor}: pass it as {@code cursor} for the next page; null on the last. */
+    public record EntryPage(List<LedgerTransaction.Entry> entries, Long nextCursor) {
+    }
+
+    /**
+     * Statement page, newest first, entries with id below {@code cursor}. Reads one row more than asked:
+     * if it exists there is another page, and the cursor is the id of the last entry returned.
+     */
+    @Transactional(readOnly = true)
+    public EntryPage entryPage(long accountId, Long cursor, int limit) {
+        List<LedgerTransaction.Entry> rows = journal.entriesForAccount(accountId, cursor, limit + 1);
+        if (rows.size() <= limit) {
+            return new EntryPage(rows, null);
+        }
+        List<LedgerTransaction.Entry> page = List.copyOf(rows.subList(0, limit));
+        return new EntryPage(page, page.getLast().id());
+    }
 }

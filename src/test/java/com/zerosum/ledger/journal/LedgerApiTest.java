@@ -55,8 +55,9 @@ class LedgerApiTest {
 
         mvc.perform(get("/accounts/{id}/entries", wallet).with(admin))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.length()").value(1))
-                .andExpect(jsonPath("$[0].direction").value("CREDIT"));
+                .andExpect(jsonPath("$.entries.length()").value(1))
+                .andExpect(jsonPath("$.entries[0].direction").value("CREDIT"))
+                .andExpect(jsonPath("$.nextCursor").doesNotExist());
     }
 
     @Test

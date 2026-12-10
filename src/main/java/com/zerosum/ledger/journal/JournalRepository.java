@@ -70,4 +70,24 @@ public class JournalRepository {
                 .query(ENTRY_MAPPER)
                 .list();
     }
+
+    /**
+     * Keyset page, newest first: up to {@code limit} entries with id below {@code beforeId} (all, if null).
+     * Walks idx_ledger_entries_account (account_id, id) backwards from the cursor, so page 1,000 costs the
+     * same as page 1: there is no OFFSET to count past.
+     */
+    public List<LedgerTransaction.Entry> entriesForAccount(long accountId, Long beforeId, int limit) {
+        return jdbc.sql("SELECT " + ENTRY_COLUMNS + """
+                         FROM ledger_entries
+                        WHERE account_id = :id
+                          AND id < :before
+                        ORDER BY id DESC
+                        LIMIT :limit
+                        """)
+                .param("id", accountId)
+                .param("before", beforeId == null ? Long.MAX_VALUE : beforeId)
+                .param("limit", limit)
+                .query(ENTRY_MAPPER)
+                .list();
+    }
 }

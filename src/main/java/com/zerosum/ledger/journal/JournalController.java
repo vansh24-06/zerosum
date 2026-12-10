@@ -1,5 +1,6 @@
 package com.zerosum.ledger.journal;
 
+import com.zerosum.ledger.common.BadRequestException;
 import com.zerosum.ledger.common.Direction;
 import com.zerosum.ledger.security.AccessGuard;
 import com.zerosum.ledger.security.Caller;
@@ -45,9 +46,25 @@ public class JournalController {
         return journal.post(req.description(), lines);
     }
 
+    static final int DEFAULT_PAGE = 50;
+    static final int MAX_PAGE = 200;
+
+    /**
+     * Statement, newest first, one page at a time: {@code ?limit=50} for the first page, then
+     * {@code ?cursor=<nextCursor>} for the next, until {@code nextCursor} is null.
+     */
     @GetMapping("/accounts/{id}/entries")
-    public List<LedgerTransaction.Entry> entries(@PathVariable long id, Authentication auth) {
+    public JournalService.EntryPage entries(@PathVariable long id,
+                                            @RequestParam(required = false) Long cursor,
+                                            @RequestParam(defaultValue = "" + DEFAULT_PAGE) int limit,
+                                            Authentication auth) {
         guard.requireCanRead(Caller.of(auth), id); // 404 if the account doesn't exist
-        return journal.entriesForAccount(id);
+        if (limit < 1 || limit > MAX_PAGE) {
+            throw new BadRequestException("limit must be between 1 and " + MAX_PAGE);
+        }
+        if (cursor != null && cursor < 1) {
+            throw new BadRequestException("cursor must be a positive entry id");
+        }
+        return journal.entryPage(id, cursor, limit);
     }
 }
