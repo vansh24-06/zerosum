@@ -41,8 +41,10 @@ public class TransferController {
     public ResponseEntity<Transfer> create(
             @RequestHeader("Idempotency-Key") @NotBlank @Size(max = 255) String idempotencyKey,
             @Valid @RequestBody TransferRequest req, Authentication auth) {
-        guard.requireCanSpendFrom(Caller.of(auth), req.fromAccountId());
-        TransferService.Result result = service.transfer(idempotencyKey, new TransferCommand(
+        Caller caller = Caller.of(auth);
+        guard.requireCanSpendFrom(caller, req.fromAccountId());
+        // The key is scoped to the caller: another user's identical key is a different key.
+        TransferService.Result result = service.transfer(caller.userId(), idempotencyKey, new TransferCommand(
                 req.fromAccountId(), req.toAccountId(), req.amountPaise(), req.description(),
                 Boolean.TRUE.equals(req.hold())));
         return ResponseEntity.status(result.replayed() ? HttpStatus.OK : HttpStatus.CREATED)

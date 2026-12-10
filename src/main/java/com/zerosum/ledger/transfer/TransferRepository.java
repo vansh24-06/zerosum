@@ -4,6 +4,7 @@ import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 
+import java.sql.Types;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -48,6 +49,14 @@ public class TransferRepository {
               FROM transfers t
             """;
 
+    /**
+     * One key in one user's scope. Two separate conditions rather than {@code IS NOT DISTINCT FROM}: Postgres
+     * can use the unique (user_id, key) index for {@code = :user} and for {@code IS NULL}, not for the latter.
+     */
+    private static String scope(Long userId) {
+        return userId == null ? "k.key = :key AND k.user_id IS NULL" : "k.key = :key AND k.user_id = :user";
+    }
+
     private final JdbcClient jdbc;
 
     public TransferRepository(JdbcClient jdbc) {
@@ -55,13 +64,26 @@ public class TransferRepository {
     }
 
     /**
-     * Tries to claim the key. If another in-flight transaction holds it, Postgres makes this
-     * INSERT wait: it returns false once that transaction commits, true if it rolls back.
+     * Tries to claim the key in this user's scope ({@code userId} null: the internal, no-user scope). If
+     * another in-flight transaction holds the same (user, key), Postgres makes this INSERT wait: it returns
+     * false once that transaction commits, true if it rolls back. Other users' keys never conflict.
      */
-    public boolean claimKey(String key) {
-        return jdbc.sql("INSERT INTO idempotency_keys (key) VALUES (:key) ON CONFLICT DO NOTHING")
+    public boolean claimKey(Long userId, String key) {
+        return jdbc.sql("INSERT INTO idempotency_keys (user_id, key) VALUES (:user, :key) ON CONFLICT DO NOTHING")
+                .param("user", userId, Types.BIGINT)
                 .param("key", key)
                 .update() == 1;
+    }
+
+    /** Points the claimed key at the transfer it created (same transaction as the claim). */
+    public void linkKey(Long userId, String key, long transferId) {
+        var update = jdbc.sql("UPDATE idempotency_keys k SET transfer_id = :transferId WHERE " + scope(userId))
+                .param("transferId", transferId)
+                .param("key", key);
+        int linked = (userId == null ? update : update.param("user", userId)).update();
+        if (linked != 1) {
+            throw new IllegalStateException("Idempotency key was not claimed: " + key);
+        }
     }
 
     /**
@@ -115,11 +137,11 @@ public class TransferRepository {
                 .isPresent();
     }
 
-    public Optional<Transfer> findByKey(String key) {
-        return jdbc.sql(SELECT + " WHERE t.idempotency_key = :key")
-                .param("key", key)
-                .query(ROW_MAPPER)
-                .optional();
+    /** The transfer this user created with this key; another user's transfer is never found. */
+    public Optional<Transfer> findByKey(Long userId, String key) {
+        var query = jdbc.sql(SELECT + " JOIN idempotency_keys k ON k.transfer_id = t.id WHERE " + scope(userId))
+                .param("key", key);
+        return (userId == null ? query : query.param("user", userId)).query(ROW_MAPPER).optional();
     }
 
     public Optional<Transfer> findById(long id) {

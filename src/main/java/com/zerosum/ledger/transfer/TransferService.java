@@ -68,8 +68,17 @@ public class TransferService {
      */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public Result transfer(String idempotencyKey, TransferCommand cmd) {
-        if (!transfers.claimKey(idempotencyKey)) {
-            Transfer original = transfers.findByKey(idempotencyKey).orElseThrow();
+        return transfer(null, idempotencyKey, cmd);
+    }
+
+    /**
+     * As {@link #transfer(String, TransferCommand)}, with the key scoped to {@code userId}: the same key from
+     * another user is a different key. Null is the internal, no-user scope.
+     */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public Result transfer(Long userId, String idempotencyKey, TransferCommand cmd) {
+        if (!transfers.claimKey(userId, idempotencyKey)) {
+            Transfer original = transfers.findByKey(userId, idempotencyKey).orElseThrow();
             if (!cmd.matches(original)) {
                 throw new IdempotencyConflictException("Idempotency-Key was already used for a different transfer");
             }
@@ -95,6 +104,7 @@ public class TransferService {
         // Postgres keeps microseconds and ROUNDS extra digits; truncate so the stored deadline is the real one.
         Instant expiresAt = cmd.hold() ? clock.instant().plus(holdTtl).truncatedTo(ChronoUnit.MICROS) : null;
         long id = transfers.insert(idempotencyKey, cmd, txnId, expiresAt);
+        transfers.linkKey(userId, idempotencyKey, id);
         recordEvent(id, cmd, null, cmd.hold() ? TransferStatus.PENDING : TransferStatus.COMPLETED,
                 "created", txnId);
         return new Result(get(id), false);

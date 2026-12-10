@@ -36,12 +36,17 @@ BEGIN
     RAISE NOTICE 'ok: no wallet is overdrawn';
 END $$;
 
--- 4. One transfer per idempotency key (also a UNIQUE constraint; this shows it held under load).
+-- 4. One transfer per idempotency key, per user: every transfer is linked from exactly one
+--    (user, key) claim, and a claim links at most one transfer (also UNIQUE constraints; this
+--    shows they held under load). The same key from two users is two claims, so it may appear twice.
 DO $$
 DECLARE dupes INT;
 BEGIN
+    SELECT COUNT(*) INTO dupes FROM transfers t
+     WHERE (SELECT COUNT(*) FROM idempotency_keys k WHERE k.transfer_id = t.id) <> 1;
+    IF dupes > 0 THEN RAISE EXCEPTION '% transfers are not linked from exactly one key', dupes; END IF;
     SELECT COUNT(*) INTO dupes FROM (
-        SELECT idempotency_key FROM transfers GROUP BY idempotency_key HAVING COUNT(*) > 1) t;
+        SELECT 1 FROM idempotency_keys GROUP BY user_id, key HAVING COUNT(*) > 1) d;
     IF dupes > 0 THEN RAISE EXCEPTION '% idempotency keys moved money twice', dupes; END IF;
     RAISE NOTICE 'ok: no idempotency key moved money twice';
 END $$;
