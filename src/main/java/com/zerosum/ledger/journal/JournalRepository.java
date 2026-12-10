@@ -5,11 +5,20 @@ import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 
+import java.time.Clock;
 import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.Collection;
 import java.util.List;
 
-/** Insert-only access to ledger_transactions / ledger_entries. There is deliberately no update or delete. */
+/**
+ * Insert-only access to ledger_transactions / ledger_entries. There is deliberately no update or delete.
+ *
+ * <p>{@code created_at} comes from the injected {@link Clock}, not Postgres' {@code now()}: the risk rules
+ * ("money out today") compare it with the clock's "now", so both must come from the same clock, also in
+ * tests that move the clock by hand. In production the clock is the system clock.
+ */
 @Repository
 public class JournalRepository {
 
@@ -24,9 +33,16 @@ public class JournalRepository {
     private static final String ENTRY_COLUMNS = "id, transaction_id, account_id, direction, amount_paise, created_at";
 
     private final JdbcClient jdbc;
+    private final Clock clock;
 
-    public JournalRepository(JdbcClient jdbc) {
+    public JournalRepository(JdbcClient jdbc, Clock clock) {
         this.jdbc = jdbc;
+        this.clock = clock;
+    }
+
+    /** Now, as Postgres will store it: it keeps microseconds (and would round extra digits). */
+    private OffsetDateTime now() {
+        return OffsetDateTime.ofInstant(clock.instant().truncatedTo(ChronoUnit.MICROS), ZoneOffset.UTC);
     }
 
     public record TxnRow(long id, String description, OffsetDateTime createdAt) {
@@ -34,10 +50,11 @@ public class JournalRepository {
 
     public TxnRow insertTransaction(String description) {
         return jdbc.sql("""
-                        INSERT INTO ledger_transactions (description) VALUES (:description)
+                        INSERT INTO ledger_transactions (description, created_at) VALUES (:description, :now)
                         RETURNING id, description, created_at
                         """)
                 .param("description", description)
+                .param("now", now())
                 .query((rs, n) -> new TxnRow(rs.getLong("id"), rs.getString("description"),
                         rs.getObject("created_at", OffsetDateTime.class)))
                 .single();
@@ -45,14 +62,15 @@ public class JournalRepository {
 
     public LedgerTransaction.Entry insertEntry(long transactionId, PostingLine line) {
         return jdbc.sql("""
-                        INSERT INTO ledger_entries (transaction_id, account_id, direction, amount_paise)
-                        VALUES (:txnId, :accountId, :direction, :amount)
+                        INSERT INTO ledger_entries (transaction_id, account_id, direction, amount_paise, created_at)
+                        VALUES (:txnId, :accountId, :direction, :amount, :now)
                         RETURNING %s
                         """.formatted(ENTRY_COLUMNS))
                 .param("txnId", transactionId)
                 .param("accountId", line.accountId())
                 .param("direction", line.direction().name())
                 .param("amount", line.amountPaise())
+                .param("now", now())
                 .query(ENTRY_MAPPER)
                 .single();
     }

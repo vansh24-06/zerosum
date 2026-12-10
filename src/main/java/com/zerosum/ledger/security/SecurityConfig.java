@@ -44,6 +44,8 @@ public class SecurityConfig {
                         .requestMatchers("/actuator/health", "/actuator/health/**", "/error").permitAll()
                         // Trusted operations: raw postings skip the overdraft check; settlement is the bank's job.
                         .requestMatchers("/ledger-transactions/**", "/reconciliations/**").hasRole("ADMIN")
+                        // Risk administration: kill switches and the record of refused transfers.
+                        .requestMatchers("/admin/**").hasRole("ADMIN")
                         .requestMatchers(HttpMethod.POST, "/transfers/*/complete", "/transfers/*/fail",
                                 "/transfers/*/reverse").hasRole("ADMIN")
                         .anyRequest().authenticated())

@@ -59,6 +59,10 @@ ledger:
     hold-ttl: 15m
     hold-expiry:
       interval: 30s
+  risk:
+    # Pre-transfer risk checks, run on every new transfer before any money moves. Amounts are paise.
+    # A refusal is 422 with a reason code and a row in risk_decisions.
+    max-transfer-paise: ${LEDGER_RISK_MAX_TRANSFER_PAISE:10000000}        # ₹1,00,000 per transfer
   security:
     # Base64 HMAC key (32+ bytes) that signs login tokens. No default on purpose: the app refuses to
     # start without one. Generate with: openssl rand -base64 32

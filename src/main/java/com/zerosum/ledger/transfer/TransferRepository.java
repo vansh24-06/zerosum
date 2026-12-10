@@ -5,9 +5,11 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 
 import java.sql.Types;
+import java.time.Clock;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Optional;
 
@@ -58,9 +60,11 @@ public class TransferRepository {
     }
 
     private final JdbcClient jdbc;
+    private final Clock clock;
 
-    public TransferRepository(JdbcClient jdbc) {
+    public TransferRepository(JdbcClient jdbc, Clock clock) {
         this.jdbc = jdbc;
+        this.clock = clock;
     }
 
     /**
@@ -88,13 +92,14 @@ public class TransferRepository {
 
     /**
      * Returns the new transfer's id. The caller must add its first event before committing.
-     * {@code holdExpiresAt} is null for a one-step transfer.
+     * {@code holdExpiresAt} is null for a one-step transfer. {@code created_at} comes from the injected clock,
+     * like the ledger's: the velocity and new-payee rules measure their windows from it.
      */
     public long insert(String key, TransferCommand cmd, long ledgerTransactionId, Instant holdExpiresAt) {
         return jdbc.sql("""
                         INSERT INTO transfers (idempotency_key, from_account_id, to_account_id, amount_paise,
-                                               description, ledger_transaction_id, hold_expires_at)
-                        VALUES (:key, :from, :to, :amount, :description, :txnId, :expiresAt)
+                                               description, ledger_transaction_id, hold_expires_at, created_at)
+                        VALUES (:key, :from, :to, :amount, :description, :txnId, :expiresAt, :now)
                         RETURNING id
                         """)
                 .param("key", key)
@@ -105,6 +110,7 @@ public class TransferRepository {
                 .param("txnId", ledgerTransactionId)
                 .param("expiresAt",
                         holdExpiresAt == null ? null : OffsetDateTime.ofInstant(holdExpiresAt, ZoneOffset.UTC))
+                .param("now", OffsetDateTime.ofInstant(clock.instant().truncatedTo(ChronoUnit.MICROS), ZoneOffset.UTC))
                 .query(Long.class)
                 .single();
     }

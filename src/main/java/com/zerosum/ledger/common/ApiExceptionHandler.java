@@ -1,6 +1,7 @@
 package com.zerosum.ledger.common;
 
 import com.zerosum.ledger.reconciliation.BadSettlementFileException;
+import com.zerosum.ledger.risk.RiskRefusedException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
@@ -27,6 +28,18 @@ public class ApiExceptionHandler {
     @ExceptionHandler({InsufficientFundsException.class, IdempotencyConflictException.class})
     ProblemDetail rejectedTransfer(RuntimeException e) {
         return ProblemDetail.forStatusAndDetail(HttpStatus.UNPROCESSABLE_CONTENT, e.getMessage());
+    }
+
+    /**
+     * A risk rule refused the transfer. Same status as insufficient funds (the request was understood but
+     * can't be carried out), plus a stable {@code code} (the rule) that clients can switch on.
+     */
+    @ExceptionHandler(RiskRefusedException.class)
+    ProblemDetail riskRefused(RiskRefusedException e) {
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.UNPROCESSABLE_CONTENT, e.getMessage());
+        problem.setTitle("Refused by risk check");
+        problem.setProperty("code", e.rule().name());
+        return problem;
     }
 
     @ExceptionHandler(BadSettlementFileException.class)

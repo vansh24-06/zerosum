@@ -14,10 +14,15 @@ import com.zerosum.ledger.journal.JournalService;
 import com.zerosum.ledger.journal.PostingLine;
 import com.zerosum.ledger.outbox.OutboxRepository;
 import com.zerosum.ledger.outbox.TransferChanged;
+import com.zerosum.ledger.risk.RiskRefusedException;
+import com.zerosum.ledger.risk.RiskService;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -41,21 +46,28 @@ public class TransferService {
     private final AccountService accounts;
     private final JournalService journal;
     private final OutboxRepository outbox;
+    private final RiskService risk;
     private final Clock clock;
     private final Duration holdTtl;
+    private final TransactionTemplate tx;
 
     // @Value injects one setting; Spring converts "15m" to a Duration.
     public TransferService(TransferRepository transfers, AccountRepository accountRows,
                            AccountService accounts, JournalService journal,
-                           OutboxRepository outbox, Clock clock,
+                           OutboxRepository outbox, RiskService risk, Clock clock,
+                           PlatformTransactionManager txManager,
                            @Value("${ledger.transfers.hold-ttl:15m}") Duration holdTtl) {
         this.transfers = transfers;
         this.accountRows = accountRows;
         this.accounts = accounts;
         this.journal = journal;
         this.outbox = outbox;
+        this.risk = risk;
         this.clock = clock;
         this.holdTtl = holdTtl;
+        // The same settings @Transactional(isolation = READ_COMMITTED) gives the other methods.
+        this.tx = new TransactionTemplate(txManager);
+        this.tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
     }
 
     /** @param replayed true if this key had already succeeded and no money moved this time */
@@ -63,11 +75,10 @@ public class TransferService {
     }
 
     /**
-     * Starts a transfer, at most once per idempotency key, never overdrawing. One-step transfers
-     * complete here; with {@code hold} the money is parked in flight until {@link #complete} or {@link #fail},
-     * or until the hold expires and {@link #expireHold} gives it back.
+     * Starts a transfer, at most once per idempotency key, never overdrawing, and only if the risk checks
+     * pass. One-step transfers complete here; with {@code hold} the money is parked in flight until
+     * {@link #complete} or {@link #fail}, or until the hold expires and {@link #expireHold} gives it back.
      */
-    @Transactional(isolation = Isolation.READ_COMMITTED)
     public Result transfer(String idempotencyKey, TransferCommand cmd) {
         return transfer(null, idempotencyKey, cmd);
     }
@@ -75,9 +86,26 @@ public class TransferService {
     /**
      * As {@link #transfer(String, TransferCommand)}, with the key scoped to {@code userId}: the same key from
      * another user is a different key. Null is the internal, no-user scope.
+     *
+     * <p>Not {@code @Transactional}: the transaction is opened by hand with {@link TransactionTemplate}, so
+     * that code can run AFTER it rolls back. A risk refusal rolls back everything (key claim included, so
+     * the client may retry the key later), and only then is the refusal recorded, in a new short transaction:
+     * the locks are gone and only one connection is ever in use. (Recording it in a nested REQUIRES_NEW
+     * transaction while the locks are held would need a second connection per request: under load, every
+     * pooled connection could end up waiting for one more, and the pool would deadlock.)
+     * Call it outside any transaction; inside one, the record would be rolled back with the caller's.
      */
-    @Transactional(isolation = Isolation.READ_COMMITTED)
     public Result transfer(Long userId, String idempotencyKey, TransferCommand cmd) {
+        try {
+            return tx.execute(status -> start(userId, idempotencyKey, cmd));
+        } catch (RiskRefusedException refused) {
+            risk.recordRefusal(userId, cmd.fromAccountId(), cmd.toAccountId(), cmd.amountPaise(), idempotencyKey,
+                    refused);
+            throw refused;
+        }
+    }
+
+    private Result start(Long userId, String idempotencyKey, TransferCommand cmd) {
         if (!transfers.claimKey(userId, idempotencyKey)) {
             Transfer original = transfers.findByKey(userId, idempotencyKey).orElseThrow();
             if (!cmd.matches(original)) {
@@ -89,6 +117,9 @@ public class TransferService {
         if (cmd.fromAccountId() == cmd.toAccountId()) {
             throw new InvalidPostingException("Cannot transfer to the same account");
         }
+        if (cmd.amountPaise() <= 0) {
+            throw new InvalidPostingException("Amounts must be positive paise, got " + cmd.amountPaise());
+        }
 
         // Lock first, check the balance second. The other way round is the double-spend bug.
         List<Account> locked = accountRows.lockInIdOrder(List.of(cmd.fromAccountId(), cmd.toAccountId()));
@@ -98,6 +129,9 @@ public class TransferService {
         if (locked.stream().anyMatch(a -> a.type() != AccountType.LIABILITY || a.code().equals(IN_FLIGHT_CODE))) {
             throw new InvalidPostingException("Transfers are only allowed between wallets (LIABILITY accounts)");
         }
+        // Risk second, under the locks: what it reads (today's debits, recent transfers) can't change until we
+        // commit. Before the funds check, so a frozen wallet says WALLET_FROZEN, not "insufficient funds".
+        risk.check(cmd.fromAccountId(), cmd.toAccountId(), cmd.amountPaise());
         requireFunds(cmd.fromAccountId(), cmd.amountPaise());
 
         long destination = cmd.hold() ? inFlightId() : cmd.toAccountId();

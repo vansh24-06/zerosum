@@ -1,6 +1,10 @@
 # Test-only settings. Spring Boot reads classpath:/config/application.yaml AFTER classpath:/application.yaml
 # and lets it win, so these override the main file without replacing it. Not used in production.
 ledger:
+  # Limits far above anything the older tests send, so they keep testing what they did (transfers, locking,
+  # the outbox) and not the risk rules. The risk tests set real limits with @SpringBootTest(properties = ...).
+  risk:
+    max-transfer-paise: 1000000000000000
   security:
     jwt-secret: ZYZeYBnk2Dpvj+p8xeTFrwoNQ/dqwzBdz5UhTsdFM78=
     bootstrap-admin:
