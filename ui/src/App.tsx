@@ -1,5 +1,6 @@
 import { useEffect, type ReactNode } from 'react'
 import { useAuth } from './auth'
+import { AdminPage } from './pages/AdminPage'
 import { LoginPage } from './pages/LoginPage'
 import { SendPage } from './pages/SendPage'
 import { WalletPage } from './pages/WalletPage'
@@ -31,6 +32,11 @@ export function App() {
           <NavLink to="/send" active={path === '/send'}>
             Send money
           </NavLink>
+          {session.isAdmin && (
+            <NavLink to="/admin" active={path === '/admin'}>
+              Admin
+            </NavLink>
+          )}
         </nav>
         <span className="who">
           {session.username}
@@ -48,6 +54,7 @@ export function App() {
 function route(path: string): ReactNode {
   if (path === '/' || path === '/login') return <WalletsPage />
   if (path === '/send') return <SendPage />
+  if (path === '/admin') return <AdminPage />
   const wallet = matchPath('/wallets/:id', path)
   if (wallet && /^\d+$/.test(wallet.id)) return <WalletPage id={Number(wallet.id)} />
   return (
