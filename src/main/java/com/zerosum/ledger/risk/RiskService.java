@@ -26,11 +26,13 @@ import java.util.Optional;
 public class RiskService {
 
     private final RiskRepository risk;
+    private final KillSwitchRepository switches;
     private final RiskProperties limits;
     private final Clock clock;
 
-    public RiskService(RiskRepository risk, RiskProperties limits, Clock clock) {
+    public RiskService(RiskRepository risk, KillSwitchRepository switches, RiskProperties limits, Clock clock) {
         this.risk = risk;
+        this.switches = switches;
         this.limits = limits;
         this.clock = clock;
     }
@@ -43,6 +45,19 @@ public class RiskService {
         // Microseconds, as Postgres stores times: with nanoseconds, the driver would ROUND each bound below,
         // and a bound rounded up by a fraction of a microsecond can leave a transfer out of its own window.
         Instant now = clock.instant().truncatedTo(ChronoUnit.MICROS);
+
+        // Kill switches first. The admin's reason is internal (it may name a fraud case), so the customer
+        // gets a generic message; the reason stays in the switch's own audit row.
+        if (switches.latestPause().map(SwitchEvent::on).orElse(false)) {
+            throw new RiskRefusedException(RiskRule.TRANSFERS_PAUSED,
+                    "Transfers are paused for now. Please try again later");
+        }
+        // Exact: a freeze takes this wallet's lock, which we hold, so it committed before we locked or waits.
+        if (switches.latestFreeze(fromAccountId).map(SwitchEvent::on).orElse(false)) {
+            throw new RiskRefusedException(RiskRule.WALLET_FROZEN,
+                    "This wallet is frozen: no money can leave it. Please contact support");
+        }
+
         if (amountPaise > limits.maxTransferPaise()) {
             throw new RiskRefusedException(RiskRule.MAX_AMOUNT, "%s is over the %s limit for one transfer"
                     .formatted(Paise.format(amountPaise), Paise.format(limits.maxTransferPaise())));
