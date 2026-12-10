@@ -488,3 +488,124 @@ users with the same key get two independent transfers; a user's own retry gets t
 10 concurrent sends per user make exactly one transfer each.
 
 > "Keyset pages from a cursor, so new rows can't shift them; keys belong to the user who sent them, so nobody can collide with or probe someone else's."
+
+---
+
+## Phase 7: risk engine (limits, cooling-off, kill switches)
+
+**Pre-trade risk checks.** Trading systems check every order *before* it reaches the market (size limits,
+exposure, "is this account allowed to trade?"), because once an order executes it can't be taken back.
+Payments are the same: a transfer that went through can only be undone by a new reversing transfer, and
+only if the money is still there. So every new transfer runs a list of rules first, and the first one that
+says no stops it. Here, in order: `TRANSFERS_PAUSED`, `WALLET_FROZEN`, `MAX_AMOUNT`, `VELOCITY`,
+`DAILY_LIMIT`, `NEW_PAYEE_CAP`. A refusal is a **422** with the rule as a stable `code` (clients switch on it,
+the UI shows a plain heading) and a `detail` with the numbers, for people.
+
+**Where the checks sit.** Inside the transfer's transaction, *after* both wallets are locked and *before*
+the funds check and any ledger write:
+
+```
+claim key → lock wallets (id order) → wallet types → RISK → funds → ledger entries → transfer → event + outbox
+```
+
+After the lock, because the numbers a rule reads ("spent today") must not change between reading them and
+writing the transfer; that is the check-then-act race again (see Phase 2). Before the funds check, so a frozen
+wallet is told it is frozen, not that it is short of money. A replay of a transfer that already succeeded is
+never re-checked: no money moves, so it still gets its answer even while transfers are paused.
+
+**Recording a refusal that rolled back.** The refusal must be stored (`risk_decisions`: who, what, which
+rule, why, when), but the refused transfer's transaction rolls back, and anything written inside it goes too.
+Two ways out:
+
+- A nested `REQUIRES_NEW` transaction, written while the wallet locks are still held. It needs a *second*
+  database connection per request. Under load, every pooled connection can be held by a request that is
+  waiting for one more: the pool deadlocks.
+- Write it *after* the rollback, in a short transaction of its own (what this project does). One connection
+  at a time, no locks held.
+
+To run code after the rollback, `transfer()` opens its transaction by hand with **`TransactionTemplate`**
+instead of `@Transactional`: `tx.execute(...)` commits or rolls back when the lambda ends, and the
+`catch` after it runs with the transaction already gone. Why not just call another `@Transactional` method
+of the same class? Spring's transactions work through a *proxy* wrapped around the bean; a call from inside
+the class (`this.record(...)`) never passes through the proxy, so the annotation silently does nothing.
+`TransactionTemplate` has no such trap.
+
+**Why limits are computed from the ledger, not kept in a counter.** The obvious design is a `spent_today`
+column: add to it on every transfer, reset it at midnight. Every way that counter can go wrong is a real bug
+in real systems:
+
+- it is updated in a different place than the money, so a crash or rollback between the two leaves them
+  disagreeing (counted but not sent, or sent but not counted)
+- retries double-count unless the counter is itself idempotent
+- the midnight reset is one more job that can fail, run late, or run twice
+- once it is wrong, nothing tells you: there is no second source to compare it with
+
+The ledger already records every paisa that left the wallet, append-only, in the same transaction as the
+money. So "spent today" is a query: `SUM(amount_paise)` of the wallet's DEBIT entries since midnight in India.
+It can't drift, because there is nothing separate to drift. Midnight needs no job: tomorrow's query simply
+starts at tomorrow's midnight. It is cheap because a partial index (V12) holds just debit rows by
+`(account_id, created_at)` with the amount included, so the sum reads only today's debits for one wallet.
+The same idea gives velocity (the wallet's latest N transfers: if all N are inside the window, it has used up
+its rate) and cooling-off (when this wallet first paid that payee, and how much since), from `transfers`.
+
+**What it costs, and keeping it small.** The rules run under the payer's lock, and every other transfer from
+that wallet waits for it, so time spent there is paid by everyone in the queue. The first version read the
+rules' inputs with six separate queries: six round trips inside the critical section, and 15% less throughput
+in the load test. All six are now one SQL statement of scalar subqueries (`RiskRepository.inputs`), each a
+short indexed read; the payee total sits in a `CASE` branch, so Postgres only sums it while the cooling-off
+window is open. That brought the cost to about 10%, the price of one more statement and two more index
+entries per transfer ([numbers](../loadtest/RESULTS.md#phase-7-the-cost-of-the-risk-checks)).
+
+**Gross, not net: the trade-off.** "Spent today" counts *every* debit: a hold that later failed and was
+refunded still counts, and so does a reversal out of a wallet (a payee giving money back) and a back-office
+withdrawal. The refund or reversal does **not** free up the limit. The alternative is to net them out (count
+only transfer debits, minus failed-hold refunds and reversals back to the payer). That is friendlier, but
+more rules to get right, and it lets someone cycle money (hold, cancel, hold again) past what the limit
+meant to allow. Gross outflow is the conservative reading and needs no interpretation of what caused a debit.
+
+**Concurrency: why two transfers can't both slip under the limit.** Both transfers lock the payer's row
+first. The second waits; when it gets the lock, its next statement (under READ COMMITTED, each statement sees
+what has committed) sees the first one's debit. `RiskConcurrencyTest` pins down that exact interleaving
+(a transfer blocked on the lock, the debit committed while it waits, the transfer refused), then races 2 and
+8 threads for many rounds. Moving the check before the lock makes three of its tests fail.
+
+**Cooling-off for new payees.** Most fraud in instant payments isn't a stolen password; it is a person talked
+into paying a scammer ("your account is compromised, move your money to this safe account"). The payee is
+almost always new. So for 24 hours after a wallet first pays someone, the total it may send them is capped
+(₹5,000 by default); banks do the same when you add a new beneficiary. A scammer has a small window and a small
+amount; a genuine payee is unaffected after a day. The window opens with the first transfer that *went
+through*; a refused attempt starts nothing.
+
+**Kill switches in real payment systems.** Every serious payment system can stop money moving, fast,
+without a deploy: freeze one account (account takeover, a court order, a fraud investigation) or pause a whole
+flow (a bug paying people twice, a partner bank down, an attack in progress). Trading venues are required to
+have them for the same reason: when something is going wrong at machine speed, the first job is to stop it,
+then investigate. What makes one trustworthy:
+
+- **Stored, not in memory.** The state is in Postgres, so every app instance sees it and a restart can't
+  forget it (`KillSwitchTest` boots a second copy of the app on the same database to prove it).
+- **Audited.** Each change is a new row with the admin's id (from their token) and a required reason.
+  Like transfer status, the current state *is* the latest row, so the audit trail can't disagree with it.
+- **Exact where it matters.** A freeze takes the wallet's own row lock, the same lock transfers take: a
+  transfer in progress finishes first, and every transfer after the freeze commits sees it. The global pause
+  is read without a lock (locking one row on every transfer would make it the busiest row in the database),
+  so a transfer already past its check when the pause commits still completes.
+- **Narrow.** Freezing blocks money *leaving*; money can still arrive. Admins can still settle a frozen
+  wallet's existing holds.
+- **Quiet to the customer.** The customer sees "this wallet is frozen, contact support"; the admin's reason
+  (which may name a fraud case) stays internal.
+
+**One clock for business time.** The rules compare the clock's "now" with `ledger_entries.created_at` and
+`transfers.created_at`. Those used to come from Postgres `now()`; tests move the injected `Clock` by hours,
+so "today" and "24 h after the first transfer" would have been measured against two different clocks. Rows are
+now stamped by the injected clock (the system clock in production), truncated to microseconds as Postgres
+stores them. Truncation mattered again: with nanoseconds, the driver rounded a window bound up by a fraction
+of a microsecond, and a transfer fell out of its own velocity window.
+
+**Proof.** `RiskRefusalTest` (422 + code, no ledger rows, recorded, key reusable, rule order),
+`DailyLimitTest` (at the limit / one paisa over, holds, reversals, back-office debits, reset at the exact
+India midnight), `VelocityTest` (sliding window to the microsecond), `CoolingOffTest` (refused 1 µs before
+24 h, lifted at 24 h), `KillSwitchTest` (freeze, pause, audit, restart), `RiskConcurrencyTest`,
+`RiskAdminAuthTest` (401/403 on every admin endpoint, and nothing changes).
+
+> "Limits are a query over the append-only ledger, run under the same lock as the transfer, so they can't drift and two transfers can't race past them; kill switches are audited rows in the database, so every instance agrees and a restart can't forget."

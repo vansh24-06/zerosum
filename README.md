@@ -12,6 +12,8 @@ The name is its core rule: in every transaction, debits minus credits sum to zer
 - **Events:** transactional outbox to Kafka, at-least-once, in order per account
 - **Reconciliation:** daily check against a settlement file; mismatches become exceptions
 - **Access control:** JWT login; users spend only from wallets they own
+- **Risk engine:** per-transfer, daily and velocity limits computed from the ledger, a cooling-off cap for new
+  payees, and audited kill switches (freeze a wallet, pause all transfers)
 - **Web UI:** React + TypeScript wallets, statements, transfers and an admin view, served by nginx
 
 A learning project, built phase by phase, each phase ending in a test that proves it.
@@ -27,14 +29,14 @@ flowchart LR
     subgraph app [Spring Boot app]
         sec[Security filter<br/>JWT check, roles]
         ctl[Controllers<br/>+ AccessGuard ownership]
-        svc[Services<br/>Transfer, Journal, Reconciliation]
+        svc[Services<br/>Transfer + risk checks,<br/>Journal, Reconciliation]
         relay[Outbox relay<br/>every 1s]
         expiry[Hold expiry job<br/>every 30s]
         recon[Reconciliation job<br/>02:00 IST]
     end
 
     subgraph pg [PostgreSQL 16]
-        ledger[(accounts<br/>ledger_entries<br/>transfers + events)]
+        ledger[(accounts<br/>ledger_entries<br/>transfers + events<br/>risk decisions + kill switches)]
         outbox[(outbox)]
     end
 
@@ -69,10 +71,10 @@ docker compose down                  # add -v to also delete the data volumes
 
 | Command | What it does |
 |---|---|
-| `./mvnw test` | All 125 tests, against throwaway Postgres and Kafka containers (Testcontainers) |
+| `./mvnw test` | All 163 tests, against throwaway Postgres and Kafka containers (Testcontainers) |
 | `./mvnw spring-boot:test-run` | The app on localhost:8080 with its own throwaway Postgres |
 | `loadtest/run.sh` | k6 load test against the Compose stack, then ledger invariants in Postgres |
-| `cd ui && npm test` | The UI's 13 Vitest + React Testing Library tests (no browser or backend needed) |
+| `cd ui && npm test` | The UI's 23 Vitest + React Testing Library tests (no browser or backend needed) |
 | `cd ui && npm run dev` | The UI with hot reload on localhost:5173, proxying `/api` to localhost:8080 |
 
 CI runs the backend suite, the UI tests and type-checked build, and builds both Docker images on every
@@ -85,7 +87,7 @@ push and pull request.
 | ![Wallets with balances](docs/screenshots/wallets.png) | ![Statement with Load more](docs/screenshots/statement.png) |
 | **Wallets**: your wallets with balances; open a new one. | **Statement**: newest first, 20 lines at a time; "Load more" follows `nextCursor`. |
 | ![Send money, overdraft refused](docs/screenshots/send-overdraft.png) | ![Admin view](docs/screenshots/admin.png) |
-| **Send money**: an overdraft is refused with the server's reason. | **Admin**: latest reconciliation, recent transfers by state, reversals with reasons. |
+| **Send money**: an overdraft is refused with the server's reason. | **Admin**: latest reconciliation, recent transfers by state, reversals with reasons. (Taken before Phase 7: the page now starts with the kill switches and recent risk decisions.) |
 | ![Login after the session expired](docs/screenshots/login-expired.png) | |
 | **Session expiry**: after 15 minutes you are sent back to log in, with this message. | |
 
@@ -119,6 +121,11 @@ For development, run the API with `./mvnw spring-boot:test-run` and the UI with 
   arithmetic (never `parseFloat`), and amounts are formatted as rupees only on screen.
 - **Admin only by role.** The Admin link shows only for the `ADMIN` role from the token; the server enforces the
   role on every admin request regardless.
+- **Risk refusals in plain words.** A 422 with a risk `code` gets a heading ("Daily limit reached.", "This wallet
+  is frozen.", "New payee limit."...), the server's detail with the numbers, and a note that no money moved.
+- **Kill switches on the admin page.** Pause or resume all transfers, freeze or unfreeze a wallet by number;
+  each needs a reason. The page shows who flipped each switch, when and why, the frozen wallets, and the most
+  recent refused transfers.
 
 ## API
 
@@ -141,10 +148,38 @@ No token or a bad one is **401**; a valid token without permission is **403**.
 | GET | `/reconciliations?limit=50&cursor=…` | admin | Reconciled days, newest first, with match and exception counts: `{items, nextCursor}` (cursor is a date) |
 | POST, GET | `/reconciliations/{date}` | admin | Reconcile a day (safe to rerun); read the result |
 | POST | `/reconciliations/{date}/simulated-file` | admin | Write a fake settlement file with chosen errors |
+| GET | `/admin/risk-decisions?limit=50&cursor=…` | admin | Refused transfers, newest first: who, what, rule, reason, when |
+| GET | `/admin/risk/status` | admin | Are transfers paused; which wallets are frozen (with admin, reason, time) |
+| POST | `/admin/wallets/{id}/freeze`, `/unfreeze` | admin | Freeze or unfreeze a wallet; body `{"reason": "…"}` |
+| POST | `/admin/transfers/pause`, `/resume` | admin | Pause or resume every transfer; body `{"reason": "…"}` |
 | GET | `/actuator/health` | anyone | Health check |
 
 Errors are [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem-details JSON:
-400 bad input, 404 not found, 409 illegal state change, 422 insufficient funds or reused key.
+400 bad input, 404 not found, 409 illegal state change, 422 insufficient funds, reused key or a risk refusal.
+A risk refusal adds a stable `code`:
+
+```json
+{"title": "Refused by risk check", "status": 422, "code": "DAILY_LIMIT",
+ "detail": "₹1900.00 out of this wallet today already; ₹200.00 more would pass the daily limit of ₹2000.00"}
+```
+
+### Risk limits
+
+Set in `application.yaml` (`ledger.risk.*`), or with the environment variables (in `.env` for Compose).
+Amounts are paise. Changing one needs a restart.
+
+| Code | Rule | Default | Variable |
+|---|---|---|---|
+| `TRANSFERS_PAUSED` | An admin paused all transfers | | |
+| `WALLET_FROZEN` | An admin froze the payer's wallet (it may still receive) | | |
+| `MAX_AMOUNT` | One transfer above the maximum | ₹1,00,000 | `LEDGER_RISK_MAX_TRANSFER_PAISE` |
+| `VELOCITY` | More than N transfers from one wallet in a sliding window | 10 per 60 s | `LEDGER_RISK_VELOCITY_MAX_TRANSFERS`, `_WINDOW` |
+| `DAILY_LIMIT` | Money out of one wallet today (midnight to midnight, India) plus this transfer | ₹2,00,000 | `LEDGER_RISK_DAILY_OUTGOING_PAISE` |
+| `NEW_PAYEE_CAP` | Total to a payee in the first 24 h after the first transfer to them | ₹5,000 | `LEDGER_RISK_NEW_PAYEE_CAP_PAISE`, `_PERIOD` |
+
+Rules are checked in this order and the first that fails is reported. Every refusal is stored in
+`risk_decisions` and writes nothing to the ledger; its idempotency key stays free for a later retry. A retry of
+a transfer that already succeeded is not checked again (no money moves).
 
 ### A transfer, step by step
 
@@ -217,6 +252,14 @@ an event without the change, or a change without its event. A relay publishes to
 and marks the row sent only after the broker's ack: at-least-once, deduplicated by `eventId`. An event waits
 while an older one for either of its accounts is unsent, so each account's stream is in order.
 
+**Risk checks before money moves.** Every new transfer passes the rules above inside its transaction, after
+both wallets are locked and before the funds check and any ledger write. Limits are computed from the ledger
+(the wallet's debit entries since midnight; its latest transfers; what it has sent a payee), never from a
+counter that could drift, and under the payer's lock, so two parallel transfers can't both slip under a limit.
+A refusal rolls back, then is recorded in a short transaction of its own. Kill switches are append-only event
+rows with the admin and a reason, so they survive restarts; a freeze takes the wallet's lock, so it applies
+at an exact point.
+
 **JDBC, not JPA.** Every statement is hand-written SQL (`JdbcClient`). An ORM's automatic `UPDATE`s fight an
 append-only design, and the guarantees here live in exact SQL: locks, `RETURNING`, constraints.
 
@@ -237,6 +280,11 @@ idempotency keys. Full write-up: [loadtest/RESULTS.md](loadtest/RESULTS.md).
 
 Before the relay was batched: 608 transfers/s, p95 183 ms, and events reached Kafka up to about 6 minutes late.
 
+**With the Phase 7 risk checks** (same day, same machine, both builds): 578 → 520 transfers/s (about −10%),
+p95 194 → 211 ms, still 0 errors and 0 risk refusals at default limits (velocity off for the hot wallet).
+Reading every rule's input in one statement under the payer's lock, instead of six, recovered a third of the
+first version's cost ([details](loadtest/RESULTS.md#phase-7-the-cost-of-the-risk-checks)).
+
 After the run: the sum of all balances was unchanged, no wallet was negative, debits equalled credits
 across the ledger, no idempotency key moved money twice, and Kafka held every event.
 
@@ -256,8 +304,18 @@ across the ledger, no idempotency key moved money twice, and Kafka held every ev
   payer wallet's owner, including any an admin sent on the owner's behalf.
 - **INR only.** Sent outbox rows are kept, not archived. Holds created before hold expiry existed never expire.
 - **Simulated bank side**: the settlement file is generated, not received from a real bank.
-- **UI:** reloading the page logs you out (the token is only in memory). It is read-only for admins: top-ups,
-  settling holds and reversals are still API calls.
+- **The daily limit counts gross outflow.** Every debit since midnight counts: a hold that failed and was
+  refunded, a reversal out of the wallet, a back-office withdrawal. Money coming back does not free up the
+  limit. The alternative, netting refunds and reversals out, is friendlier but more rules to get right and
+  lets someone cycle money past the limit ([why](docs/CONCEPTS.md#phase-7-risk-engine-limits-cooling-off-kill-switches)).
+  The new-payee cap counts the same way.
+- **Risk limits are global**, the same for every wallet, set in config and changed by a restart. No per-user
+  limits or admin overrides. Only refusals are recorded, not allowed transfers.
+- **The global pause is not instant for transfers already being checked.** It is read without a lock, so a
+  transfer past its check when the pause commits still completes. A wallet freeze is exact (it takes the
+  wallet's lock).
+- **UI:** reloading the page logs you out (the token is only in memory). Admins can flip the kill switches there;
+  top-ups, settling holds and reversals are still API calls.
 
 ## Roadmap
 
@@ -268,5 +326,5 @@ across the ledger, no idempotency key moved money twice, and Kafka held every ev
 - [x] 5. Daily reconciliation against a simulated settlement file
 - [x] Hardening: JWT auth and ownership, hold expiry, lock-order proof, Kafka publisher
 - [x] 6. Docker image, Compose stack, CI, load test
-- [ ] 7. Payment kill switch / cooling-off risk engine
+- [x] 7. Risk engine: limits from the ledger, cooling-off for new payees, kill switches
 - [x] Dashboard / UI: React + TypeScript, served by nginx in Compose
