@@ -57,8 +57,9 @@ export function sessionFromToken(token: Token, now = Date.now()): Session {
   }
 }
 
-export function AuthProvider({ children }: { children: ReactNode }) {
-  const [session, setSession] = useState<Session | null>(null)
+/** `initialSession` lets tests start logged in; the app always starts logged out. */
+export function AuthProvider({ children, initialSession = null }: { children: ReactNode; initialSession?: Session | null }) {
+  const [session, setSession] = useState<Session | null>(initialSession)
   const [notice, setNotice] = useState<string | null>(null)
 
   const logout = useCallback((why?: string) => {
