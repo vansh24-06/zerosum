@@ -12,6 +12,7 @@ The name is its core rule: in every transaction, debits minus credits sum to zer
 - **Events:** transactional outbox to Kafka, at-least-once, in order per account
 - **Reconciliation:** daily check against a settlement file; mismatches become exceptions
 - **Access control:** JWT login; users spend only from wallets they own
+- **Web UI:** React + TypeScript wallets, statements, transfers and an admin view, served by nginx
 
 A learning project, built phase by phase, each phase ending in a test that proves it.
 
@@ -19,7 +20,9 @@ A learning project, built phase by phase, each phase ending in a test that prove
 
 ```mermaid
 flowchart LR
+    browser([Browser])
     client([Client / curl / k6])
+    ui[nginx<br/>React UI + /api proxy]
 
     subgraph app [Spring Boot app]
         sec[Security filter<br/>JWT check, roles]
@@ -38,6 +41,7 @@ flowchart LR
     kafka[[Kafka<br/>zerosum.account-events<br/>key = account id]]
     files[/settlement files/]
 
+    browser --> ui -->|/api/* without the prefix| sec
     client -->|HTTP + Bearer token| sec --> ctl --> svc
     svc -->|one transaction: entries + event + outbox row| ledger
     svc --> outbox
@@ -58,7 +62,7 @@ Needs Docker. (For the tests: JDK 21 too.)
 ```bash
 cp .env.example .env                 # then set real values; .env is gitignored
 openssl rand -base64 32              # paste the output into LEDGER_JWT_SECRET in .env
-docker compose up -d --build --wait  # app on localhost:8080, plus Postgres and Kafka
+docker compose up -d --build --wait  # UI on localhost:3000, API on localhost:8080, Postgres, Kafka
 scripts/smoke.sh                     # end-to-end check with curl: login, transfer, retry, Kafka
 docker compose down                  # add -v to also delete the data volumes
 ```
@@ -68,8 +72,58 @@ docker compose down                  # add -v to also delete the data volumes
 | `./mvnw test` | All 123 tests, against throwaway Postgres and Kafka containers (Testcontainers) |
 | `./mvnw spring-boot:test-run` | The app on localhost:8080 with its own throwaway Postgres |
 | `loadtest/run.sh` | k6 load test against the Compose stack, then ledger invariants in Postgres |
+| `cd ui && npm test` | The UI's 13 Vitest + React Testing Library tests (no browser or backend needed) |
+| `cd ui && npm run dev` | The UI with hot reload on localhost:5173, proxying `/api` to localhost:8080 |
 
-CI runs the full suite and builds the Docker image on every push and pull request.
+CI runs the backend suite, the UI tests and type-checked build, and builds both Docker images on every
+push and pull request.
+
+## Web UI
+
+| | |
+|---|---|
+| ![Wallets with balances](docs/screenshots/wallets.png) | ![Statement with Load more](docs/screenshots/statement.png) |
+| **Wallets**: your wallets with balances; open a new one. | **Statement**: newest first, 20 lines at a time; "Load more" follows `nextCursor`. |
+| ![Send money, overdraft refused](docs/screenshots/send-overdraft.png) | ![Admin view](docs/screenshots/admin.png) |
+| **Send money**: an overdraft is refused with the server's reason. | **Admin**: latest reconciliation, recent transfers by state, reversals with reasons. |
+| ![Login after the session expired](docs/screenshots/login-expired.png) | |
+| **Session expiry**: after 15 minutes you are sent back to log in, with this message. | |
+
+**Run it.** `docker compose up -d --build --wait`, then open <http://localhost:3000> (`UI_PORT` in `.env`
+changes the port). Sign up, open a wallet, and fund it as the admin: a new wallet starts at ₹0.00 and only an
+admin can post top-ups. The admin is `LEDGER_ADMIN_USERNAME` / `LEDGER_ADMIN_PASSWORD` from `.env`:
+
+```bash
+B=http://localhost:8080; J='Content-Type: application/json'
+ADMIN_TOKEN=$(curl -s -X POST $B/auth/login -H "$J" -d '{"username":"admin","password":"<LEDGER_ADMIN_PASSWORD>"}' \
+  | sed 's/.*"accessToken":"\([^"]*\)".*/\1/')
+# Once: a cash account (an ASSET) for money coming into the bank. Note its "id".
+curl -s -X POST $B/accounts -H "$J" -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"code":"cash","name":"Cash","type":"ASSET"}'
+# Top up wallet #WALLET (shown on the wallet's card) with ₹5,000.00 from cash account #CASH:
+curl -s -X POST $B/ledger-transactions -H "$J" -H "Authorization: Bearer $ADMIN_TOKEN" -d '{
+  "description": "top-up",
+  "lines": [{"accountId": CASH,   "direction": "DEBIT",  "amountPaise": 500000},
+            {"accountId": WALLET, "direction": "CREDIT", "amountPaise": 500000}]}'
+```
+
+For development, run the API with `./mvnw spring-boot:test-run` and the UI with `cd ui && npm install && npm run dev`
+(<http://localhost:5173>; set `API_URL` if the API isn't on localhost:8080).
+
+**How it works**
+
+- **One origin, no CORS.** The browser only talks to nginx (or Vite's dev server), which forwards `/api/*` to
+  the app without the prefix. Same origin means the API needs no CORS configuration.
+- **Token in memory only.** The JWT lives in React state, never in `localStorage` or a cookie, so an injected
+  script can't read it from storage; nginx also sends a strict Content-Security-Policy. A timer set from
+  `expiresIn`, and any 401, end the session and show *"Your session expired (sessions last 15 minutes)"*.
+- **No double sends.** The transfer form creates an `Idempotency-Key` per attempt and reuses it for every retry
+  of the same form, so a double click, timeout or lost response replays the first transfer instead of moving
+  money again (the UI says *"Already sent"*). Success, or editing any field, starts a new attempt.
+- **Paise everywhere.** The UI sends and receives integer paise. Typed rupees are parsed with string and integer
+  arithmetic (never `parseFloat`), and amounts are formatted as rupees only on screen.
+- **Admin only by role.** The Admin link shows only for the `ADMIN` role from the token; the server enforces the
+  role on every admin request regardless.
 
 ## API
 
@@ -198,6 +252,9 @@ across the ledger, no idempotency key moved money twice, and Kafka held every ev
   payer wallet's owner, including any an admin sent on the owner's behalf.
 - **INR only.** Sent outbox rows are kept, not archived. Holds created before hold expiry existed never expire.
 - **Simulated bank side**: the settlement file is generated, not received from a real bank.
+- **UI:** reloading the page logs you out (the token is only in memory). It is read-only for admins: top-ups,
+  settling holds and reversals are still API calls. A user's transfer list walks transfers newest first and
+  filters by owner, with no index on the payer and payee columns: fine at this scale, slow on a large table.
 
 ## Roadmap
 
@@ -209,4 +266,4 @@ across the ledger, no idempotency key moved money twice, and Kafka held every ev
 - [x] Hardening: JWT auth and ownership, hold expiry, lock-order proof, Kafka publisher
 - [x] 6. Docker image, Compose stack, CI, load test
 - [ ] 7. Payment kill switch / cooling-off risk engine
-- [ ] Dashboard / UI
+- [x] Dashboard / UI: React + TypeScript, served by nginx in Compose
