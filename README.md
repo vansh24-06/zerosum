@@ -81,7 +81,8 @@ No token or a bad one is **401**; a valid token without permission is **403**.
 | POST | `/auth/register` | anyone | Sign up (always a plain user) |
 | POST | `/auth/login` | anyone | Get a 15-minute token |
 | POST | `/accounts` | user, admin | Open an account (users: own wallets only) |
-| GET | `/accounts/{id}`, `/{id}/balance`, `/{id}/entries` | owner, admin | Details, balance, statement |
+| GET | `/accounts/{id}`, `/{id}/balance` | owner, admin | Details, balance |
+| GET | `/accounts/{id}/entries?limit=50&cursor=…` | owner, admin | Statement, newest first, a page at a time: `{entries, nextCursor}` |
 | POST | `/ledger-transactions` | admin | Raw balanced posting (top-ups, fees); no overdraft check |
 | POST | `/transfers` | payer's owner | Transfer; needs `Idempotency-Key`; `"hold": true` starts it as pending |
 | GET | `/transfers/{id}`, `/{id}/events` | payer, payee, admin | Status and audit trail |
@@ -139,8 +140,12 @@ events. Balances are never stored; they are always `SUM(entries)`. Mistakes are 
 entries, so the history is the audit trail. A transfer's status is its latest event row.
 
 **Idempotency.** A client that times out retries with the same `Idempotency-Key`. The key is inserted in
-the same transaction as the money; a concurrent duplicate waits on the primary key, then gets the original
-transfer back. A failed transfer rolls back its key, so it can be retried.
+the same transaction as the money; a concurrent duplicate waits on the unique constraint, then gets the
+original transfer back. A failed transfer rolls back its key, so it can be retried. Keys are scoped to the
+user: the same key from two users is two transfers, and nobody can probe for another user's keys.
+
+**Statements are paginated by cursor.** `GET /accounts/{id}/entries` returns up to `limit` entries (default
+50, max 200), newest first, plus `nextCursor`; pass it as `cursor` for the next page, until it is null.
 
 **Lock ordering.** A transfer locks both accounts with `SELECT ... FOR UPDATE ORDER BY id` *before* checking
 the balance (check-then-lock would allow a double spend). Every path locks in id order, so A→B and B→A can't
@@ -182,12 +187,12 @@ across the ledger, no idempotency key moved money twice, and Kafka held every ev
   batching). Draining a backlog it reaches about 517 events/s. One account's records are sent one after
   another, each after the previous one's ack, so a single very hot account caps the rate
   ([details](loadtest/RESULTS.md#relay-capacity-draining-a-backlog)).
-- **Idempotency keys are global**, not per user. Reusing another user's key returns 422, which reveals that
-  the key exists. Keys should be scoped to the caller.
 - **Tokens can't be revoked** before they expire (15 minutes). No refresh tokens, no login rate limiting.
 - **Single node.** Compose runs one Postgres and one Kafka broker (replication factor 1): no high availability.
   The app serves plain HTTP; put TLS in front of it.
-- **Statements aren't paginated**: `/accounts/{id}/entries` returns every entry.
+- **Statements page backwards only**, from the newest entry, by id. No date filter or page count.
+- **Idempotency keys are kept forever** (no expiry). Keys used before per-user scoping are attributed to the
+  payer wallet's owner, including any an admin sent on the owner's behalf.
 - **INR only.** Sent outbox rows are kept, not archived. Holds created before hold expiry existed never expire.
 - **Simulated bank side**: the settlement file is generated, not received from a real bank.
 

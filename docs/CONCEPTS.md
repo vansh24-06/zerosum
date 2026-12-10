@@ -142,8 +142,8 @@ retries with the same key. The first statement inserts the key (`ON CONFLICT DO 
 concurrent duplicate waits on the primary key, then returns the original transfer. Same key with
 a different body is a 422. The key commits with the money, so a failed transfer releases it.
 
-**Scope.** Keys are global, not per user, and the raw `/ledger-transactions` API has no overdraft check.
-Hardening 1 made that API admin-only; keys are still global (see the README's known limits).
+**Scope.** In Phase 2 keys were global, and the raw `/ledger-transactions` API has no overdraft check.
+Hardening 1 made that API admin-only; the hardening pass before the UI scoped keys per user (below).
 
 > "I lock accounts in id order, then check the balance, then post. The idempotency key commits in the same transaction, so a retry can never move money twice."
 ---
@@ -449,3 +449,42 @@ the retry; 16 writers, 3 relays and 5% random failures leave every account's str
 with no failures, each event arrives exactly once per account. The older `KafkaPublisherTest` is unchanged.
 
 > "Batch per transaction, send all, wait once, one UPDATE; chain per key so a failure can't be overtaken."
+
+---
+
+## Before the UI: pagination and per-user keys
+
+**Offset vs keyset pagination.** Offset paging is `ORDER BY id DESC LIMIT 50 OFFSET 500`: "skip 500 rows,
+give me 50". Two problems. Postgres still reads and throws away the 500 skipped rows, so deep pages get
+slower. And if a new entry arrives between two requests, every row shifts down by one: the next page repeats
+a row you already saw (or, when rows go away, skips one). Keyset (cursor) paging remembers *where you were*
+instead of *how many you skipped*: `WHERE id < :cursor ORDER BY id DESC LIMIT 50`, where the cursor is the
+last id of the previous page. The `(account_id, id)` index jumps straight to the cursor, so page 1,000 costs
+the same as page 1. New entries get higher ids, so they land above the first page and never shift later
+pages. The cost: you can only move forward from a cursor (no "jump to page 37", no total page count),
+which suits a statement you scroll through.
+
+**How the API does it.** It asks Postgres for `limit + 1` rows. If the extra row exists, there is another
+page, and `nextCursor` is the id of the last row returned; otherwise `nextCursor` is null. `limit` is
+1 to 200 (default 50), so no single request can ask for a whole history. The id makes a strict order:
+ids are unique, so no two entries tie (a timestamp could tie, and ties make cursors skip or repeat rows).
+
+**Why idempotency keys are scoped to the user.** A key only means something to the client that made it:
+"this is my request #42". With one global namespace, two unrelated users who both send `order-42` collide,
+and the second gets the first one's error. Worse, the 422 "key already used for a different transfer"
+told a caller that *someone* had used that key: an information leak. Now the key is unique on
+`(user_id, key)` (migration V9). The same key from two users is two transfers. Reusing another user's
+key is indistinguishable from using a fresh one. Your own retry still returns your original response.
+
+**How the migration works without breaking append-only.** The claim table (`idempotency_keys`) gets
+`user_id` and a `transfer_id` link; replays find the transfer through the claim. `transfers.idempotency_key`
+just stops being unique, so the append-only `transfers` table isn't updated. Existing keys are scoped to
+the payer wallet's owner. `user_id` NULL is an internal "no user" scope, kept unique with
+`UNIQUE NULLS NOT DISTINCT` (Postgres normally treats every NULL as different from every other).
+
+**Proof.** `StatementPaginationTest` pages through 500 entries, 37 at a time, while another thread keeps
+writing to the same account: each entry is seen exactly once, newest first. `IdempotencyScopeTest`: two
+users with the same key get two independent transfers; a user's own retry gets the original body back;
+10 concurrent sends per user make exactly one transfer each.
+
+> "Keyset pages from a cursor, so new rows can't shift them; keys belong to the user who sent them, so nobody can collide with or probe someone else's."
