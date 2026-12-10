@@ -155,22 +155,11 @@ public class TransferRepository {
      * Keyset page, newest first: up to {@code limit} transfers with id below {@code beforeId} (all, if null).
      * Each filter applies only when non-null: {@code visibleToUser} keeps transfers whose payer or payee
      * account that user owns; {@code accountId} keeps those paying from or to that account; {@code status}
-     * keeps those whose latest event has that status. Status is derived, so it is filtered after the
-     * subquery computes it; the planner still walks the primary key backwards and stops at {@code limit}.
+     * keeps those whose latest event has that status.
      */
     public List<Transfer> page(Long visibleToUser, Long accountId, TransferStatus status, Long beforeId,
                                int limit) {
-        StringBuilder where = new StringBuilder("t.id < :before");
-        if (visibleToUser != null) {
-            where.append(" AND (EXISTS (SELECT 1 FROM accounts a WHERE a.id = t.from_account_id AND a.owner_user_id = :user)")
-                    .append(" OR EXISTS (SELECT 1 FROM accounts a WHERE a.id = t.to_account_id AND a.owner_user_id = :user))");
-        }
-        if (accountId != null) {
-            where.append(" AND (t.from_account_id = :account OR t.to_account_id = :account)");
-        }
-        var query = jdbc.sql("SELECT * FROM (" + SELECT + " WHERE " + where + ") s"
-                        + (status == null ? "" : " WHERE s.status = :status")
-                        + " ORDER BY s.id DESC LIMIT :limit")
+        var query = jdbc.sql(visibleToUser == null && accountId == null ? allSql(status) : byAccountSql(visibleToUser, accountId, status))
                 .param("before", beforeId == null ? Long.MAX_VALUE : beforeId)
                 .param("limit", limit);
         if (visibleToUser != null) {
@@ -183,6 +172,43 @@ public class TransferRepository {
             query = query.param("status", status.name());
         }
         return query.query(ROW_MAPPER).list();
+    }
+
+    /** Every transfer: walk the primary key backwards from the cursor and stop at {@code limit}. */
+    private static String allSql(TransferStatus status) {
+        return "SELECT * FROM (" + SELECT + " WHERE t.id < :before) s"
+                + (status == null ? "" : " WHERE s.status = :status")
+                + " ORDER BY s.id DESC LIMIT :limit";
+    }
+
+    /**
+     * Transfers from or to some wallets (a user's, or one account), via the indexes of V10. The newest
+     * {@code limit} paid FROM those wallets and the newest {@code limit} paid TO them are each a short scan of
+     * their own index; UNION merges them (a transfer between two of them appears once) and the newest
+     * {@code limit} of the merge are the page. That is exact: each row of the true page is within the newest
+     * {@code limit} of its own side. The status filter sits inside both sides, so a filtered page is never cut
+     * short. LATERAL ... LIMIT 1 fetches each chosen row by primary key: without the LIMIT, Postgres folds it
+     * into a plain join and may scan the whole table to find those few rows.
+     */
+    private static String byAccountSql(Long visibleToUser, Long accountId, TransferStatus status) {
+        String wallets = accountId == null ? "SELECT a.id FROM accounts a WHERE a.owner_user_id = :user"
+                : visibleToUser == null ? ":account"
+                : "SELECT a.id FROM accounts a WHERE a.id = :account AND a.owner_user_id = :user";
+        // A plain string, not a text block: a text block would strip the leading space.
+        String statusFilter = status == null ? ""
+                : " AND (SELECT e.to_status FROM transfer_events e WHERE e.transfer_id = x.id"
+                + " ORDER BY e.id DESC LIMIT 1) = :status";
+        String side = """
+                (SELECT x.id FROM transfers x
+                  WHERE x.%s IN (%s) AND x.id < :before%s
+                  ORDER BY x.id DESC LIMIT :limit)""";
+        return """
+                SELECT s.*
+                  FROM (SELECT id FROM (%s UNION %s) u ORDER BY id DESC LIMIT :limit) ids
+                 CROSS JOIN LATERAL (%s WHERE t.id = ids.id LIMIT 1) s
+                 ORDER BY s.id DESC
+                """.formatted(side.formatted("from_account_id", wallets, statusFilter),
+                side.formatted("to_account_id", wallets, statusFilter), SELECT);
     }
 
     /** Holds that are still PENDING although their time is up, soonest first. Not locked: callers re-check. */

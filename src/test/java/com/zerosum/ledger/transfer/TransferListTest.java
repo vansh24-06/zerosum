@@ -102,6 +102,65 @@ class TransferListTest {
                 .andExpect(status().isBadRequest());
     }
 
+    /** It is both paid from and paid to one of her wallets: the two index scans must not show it twice. */
+    @Test
+    void aTransferBetweenTwoOfMyOwnWalletsIsListedOnce() throws Exception {
+        long savings = accounts.open("savings:" + UUID.randomUUID(), "Savings", AccountType.LIABILITY, alice.id()).id();
+        long toBob = pay(alice, aliceWallet, bobWallet, 100);
+        long toSelf = pay(alice, aliceWallet, savings, 200);
+
+        assertThat(ids(get("/transfers").with(alice.bearer()))).containsExactly(toSelf, toBob);
+        assertThat(ids(get("/transfers").with(alice.bearer()).param("accountId", "" + savings)))
+                .containsExactly(toSelf);
+    }
+
+    /**
+     * The status filter is applied inside each index scan, before the page is cut: every page is full until
+     * the last, even when most of the user's transfers have another status.
+     */
+    @Test
+    void filteredPagesAreFullAndInOrder() throws Exception {
+        List<Long> reversed = new ArrayList<>();
+        List<Long> completed = new ArrayList<>();
+        for (int i = 1; i <= 9; i++) {
+            boolean incoming = i % 2 == 0; // mix both sides: Carol pays Alice, Alice pays Bob
+            long id = incoming ? pay(carol, carolWallet, aliceWallet, i * 10) : pay(alice, aliceWallet, bobWallet, i * 10);
+            if (i % 3 != 0) {
+                transfers.reverse(id, "test");
+                reversed.add(id);
+            } else {
+                completed.add(id);
+            }
+        }
+
+        assertThat(walk(alice, "REVERSED", 2)).isEqualTo(reversed.reversed());   // 6: pages of 2, 2, 2
+        assertThat(walk(alice, "COMPLETED", 2)).isEqualTo(completed.reversed()); // 3: pages of 2, 1
+        assertThat(walk(alice, null, 4)).hasSize(9);
+    }
+
+    /** Follows nextCursor to the end; asserts every page but the last is full. */
+    private List<Long> walk(ApiAuth.TestUser user, String status, int limit) throws Exception {
+        List<Long> seen = new ArrayList<>();
+        Number cursor = null;
+        do {
+            var request = get("/transfers").with(user.bearer()).param("limit", "" + limit);
+            if (status != null) {
+                request.param("status", status);
+            }
+            if (cursor != null) {
+                request.param("cursor", cursor.toString());
+            }
+            String body = mvc.perform(request).andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+            List<Number> ids = JsonPath.read(body, "$.items[*].id");
+            cursor = JsonPath.read(body, "$.nextCursor");
+            if (cursor != null) {
+                assertThat(ids).as("a page before the last is full").hasSize(limit);
+            }
+            ids.forEach(id -> seen.add(id.longValue()));
+        } while (cursor != null);
+        return seen;
+    }
+
     @Test
     void pagesWalkEveryTransferOnceNewestFirst() throws Exception {
         List<Long> made = new ArrayList<>();

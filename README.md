@@ -69,7 +69,7 @@ docker compose down                  # add -v to also delete the data volumes
 
 | Command | What it does |
 |---|---|
-| `./mvnw test` | All 123 tests, against throwaway Postgres and Kafka containers (Testcontainers) |
+| `./mvnw test` | All 125 tests, against throwaway Postgres and Kafka containers (Testcontainers) |
 | `./mvnw spring-boot:test-run` | The app on localhost:8080 with its own throwaway Postgres |
 | `loadtest/run.sh` | k6 load test against the Compose stack, then ledger invariants in Postgres |
 | `cd ui && npm test` | The UI's 13 Vitest + React Testing Library tests (no browser or backend needed) |
@@ -257,8 +257,7 @@ across the ledger, no idempotency key moved money twice, and Kafka held every ev
 - **INR only.** Sent outbox rows are kept, not archived. Holds created before hold expiry existed never expire.
 - **Simulated bank side**: the settlement file is generated, not received from a real bank.
 - **UI:** reloading the page logs you out (the token is only in memory). It is read-only for admins: top-ups,
-  settling holds and reversals are still API calls. A user's transfer list walks transfers newest first and
-  filters by owner, with no index on the payer and payee columns: fine at this scale, slow on a large table.
+  settling holds and reversals are still API calls.
 
 ## Roadmap
 
