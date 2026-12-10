@@ -61,17 +61,33 @@ abstract class RiskTestSupport {
     }
 
     ResultActions send(TestUser payer, long from, long to, long paise, String key) throws Exception {
+        return send(payer, from, to, paise, key, false);
+    }
+
+    /** {@code hold}: start the transfer as PENDING (the money leaves the payer now, into transfers-in-flight). */
+    ResultActions send(TestUser payer, long from, long to, long paise, String key, boolean hold) throws Exception {
         return mvc.perform(post("/transfers").with(payer.bearer())
                 .header("Idempotency-Key", key)
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("""
-                        {"fromAccountId": %d, "toAccountId": %d, "amountPaise": %d, "description": "risk test"}
-                        """.formatted(from, to, paise)));
+                        {"fromAccountId": %d, "toAccountId": %d, "amountPaise": %d, "description": "risk test",
+                         "hold": %b}
+                        """.formatted(from, to, paise, hold)));
     }
 
-    /** Sends and expects 201. */
-    void sendOk(TestUser payer, long from, long to, long paise) throws Exception {
-        send(payer, from, to, paise).andExpect(status().isCreated());
+    /** Starts a hold and returns the transfer id. */
+    long holdOk(TestUser payer, long from, long to, long paise) throws Exception {
+        String json = send(payer, from, to, paise, UUID.randomUUID().toString(), true)
+                .andExpect(status().isCreated())
+                .andReturn().getResponse().getContentAsString();
+        return ((Number) JsonPath.read(json, "$.id")).longValue();
+    }
+
+    /** Sends and expects 201. Returns the transfer id. */
+    long sendOk(TestUser payer, long from, long to, long paise) throws Exception {
+        String json = send(payer, from, to, paise).andExpect(status().isCreated())
+                .andReturn().getResponse().getContentAsString();
+        return ((Number) JsonPath.read(json, "$.id")).longValue();
     }
 
     /** Sends and expects 422 with this reason code. Returns the response body. */

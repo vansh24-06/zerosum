@@ -2,11 +2,15 @@ package com.zerosum.ledger.risk;
 
 import com.zerosum.ledger.common.Page;
 import com.zerosum.ledger.common.Paise;
+import com.zerosum.ledger.reconciliation.BusinessDay;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 
 /**
  * Pre-transfer risk checks: the rules a transfer must pass before any money moves.
@@ -35,10 +39,34 @@ public class RiskService {
      * Call only with both wallets locked and inside the transfer's transaction.
      */
     public void check(long fromAccountId, long toAccountId, long amountPaise) {
+        // Microseconds, as Postgres stores times: with nanoseconds, the driver would ROUND each bound below,
+        // and a bound rounded up by a fraction of a microsecond can leave a transfer out of its own window.
+        Instant now = clock.instant().truncatedTo(ChronoUnit.MICROS);
         if (amountPaise > limits.maxTransferPaise()) {
             throw new RiskRefusedException(RiskRule.MAX_AMOUNT, "%s is over the %s limit for one transfer"
                     .formatted(Paise.format(amountPaise), Paise.format(limits.maxTransferPaise())));
         }
+
+        RiskProperties.Velocity velocity = limits.velocity();
+        int recent = risk.recentTransfersFrom(fromAccountId, velocity.maxTransfers(), now.minus(velocity.window()));
+        if (recent >= velocity.maxTransfers()) {
+            throw new RiskRefusedException(RiskRule.VELOCITY, "This wallet already made %d transfers in the last %s"
+                    .formatted(recent, humanize(velocity.window())));
+        }
+
+        // Every debit since midnight (India), whatever caused it: transfers, holds (even ones later refunded),
+        // reversals, back-office postings. Gross outflow, read from the ledger, never from a counter.
+        long spentToday = risk.debitsSince(fromAccountId, BusinessDay.startOfDayContaining(now));
+        long daily = limits.dailyOutgoingPaise();
+        if (amountPaise > daily - spentToday) { // subtraction, not spentToday + amount: can't overflow
+            throw new RiskRefusedException(RiskRule.DAILY_LIMIT,
+                    "%s out of this wallet today already; %s more would pass the daily limit of %s"
+                            .formatted(Paise.format(spentToday), Paise.format(amountPaise), Paise.format(daily)));
+        }
+    }
+
+    private static String humanize(Duration d) {
+        return d.toSeconds() % 60 == 0 ? d.toMinutes() + " min" : d.toSeconds() + " s";
     }
 
     /**

@@ -51,6 +51,42 @@ public class RiskRepository {
                 .single();
     }
 
+    /**
+     * Money that left the account since {@code since}: the sum of its DEBIT ledger entries. Straight from the
+     * ledger, so it can't drift from it; idx_ledger_entries_debits_by_time makes it a scan of just those rows.
+     */
+    public long debitsSince(long accountId, Instant since) {
+        return jdbc.sql("""
+                        SELECT COALESCE(SUM(amount_paise), 0)
+                          FROM ledger_entries
+                         WHERE account_id = :account AND direction = 'DEBIT' AND created_at >= :since
+                        """)
+                .param("account", accountId)
+                .param("since", utc(since))
+                .query(Long.class)
+                .single();
+    }
+
+    /**
+     * How many of the account's latest {@code n} transfers (as payer) were created after {@code after}. Reads
+     * at most n rows, newest first, through idx_transfers_from_account: if all n are inside the window, the
+     * wallet has used up its rate, however many older transfers it has.
+     */
+    public int recentTransfersFrom(long accountId, int n, Instant after) {
+        return jdbc.sql("""
+                        SELECT COUNT(*)
+                          FROM (SELECT created_at FROM transfers
+                                 WHERE from_account_id = :account
+                                 ORDER BY id DESC LIMIT :n) latest
+                         WHERE latest.created_at > :after
+                        """)
+                .param("account", accountId)
+                .param("n", n)
+                .param("after", utc(after))
+                .query(Integer.class)
+                .single();
+    }
+
     /** Keyset page, newest first: decisions with id below {@code beforeId} (all, if null). */
     public List<RiskDecision> decisions(Long beforeId, int limit) {
         return jdbc.sql("SELECT * FROM risk_decisions WHERE id < :before ORDER BY id DESC LIMIT :limit")

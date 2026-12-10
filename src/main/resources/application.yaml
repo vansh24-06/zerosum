@@ -63,6 +63,11 @@ ledger:
     # Pre-transfer risk checks, run on every new transfer before any money moves. Amounts are paise.
     # A refusal is 422 with a reason code and a row in risk_decisions.
     max-transfer-paise: ${LEDGER_RISK_MAX_TRANSFER_PAISE:10000000}        # ₹1,00,000 per transfer
+    daily-outgoing-paise: ${LEDGER_RISK_DAILY_OUTGOING_PAISE:20000000}    # ₹2,00,000 out of one wallet per day
+    velocity:
+      # At most max-transfers new transfers from one wallet in any sliding window. A 0s window never refuses.
+      max-transfers: ${LEDGER_RISK_VELOCITY_MAX_TRANSFERS:10}
+      window: ${LEDGER_RISK_VELOCITY_WINDOW:60s}
   security:
     # Base64 HMAC key (32+ bytes) that signs login tokens. No default on purpose: the app refuses to
     # start without one. Generate with: openssl rand -base64 32

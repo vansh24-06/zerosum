@@ -5,6 +5,10 @@ ledger:
   # the outbox) and not the risk rules. The risk tests set real limits with @SpringBootTest(properties = ...).
   risk:
     max-transfer-paise: 1000000000000000
+    daily-outgoing-paise: 1000000000000000
+    velocity:
+      max-transfers: 10
+      window: 0s        # still runs the check (reads 10 rows), never refuses
   security:
     jwt-secret: ZYZeYBnk2Dpvj+p8xeTFrwoNQ/dqwzBdz5UhTsdFM78=
     bootstrap-admin:
