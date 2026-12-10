@@ -151,6 +151,40 @@ public class TransferRepository {
                 .optional();
     }
 
+    /**
+     * Keyset page, newest first: up to {@code limit} transfers with id below {@code beforeId} (all, if null).
+     * Each filter applies only when non-null: {@code visibleToUser} keeps transfers whose payer or payee
+     * account that user owns; {@code accountId} keeps those paying from or to that account; {@code status}
+     * keeps those whose latest event has that status. Status is derived, so it is filtered after the
+     * subquery computes it; the planner still walks the primary key backwards and stops at {@code limit}.
+     */
+    public List<Transfer> page(Long visibleToUser, Long accountId, TransferStatus status, Long beforeId,
+                               int limit) {
+        StringBuilder where = new StringBuilder("t.id < :before");
+        if (visibleToUser != null) {
+            where.append(" AND (EXISTS (SELECT 1 FROM accounts a WHERE a.id = t.from_account_id AND a.owner_user_id = :user)")
+                    .append(" OR EXISTS (SELECT 1 FROM accounts a WHERE a.id = t.to_account_id AND a.owner_user_id = :user))");
+        }
+        if (accountId != null) {
+            where.append(" AND (t.from_account_id = :account OR t.to_account_id = :account)");
+        }
+        var query = jdbc.sql("SELECT * FROM (" + SELECT + " WHERE " + where + ") s"
+                        + (status == null ? "" : " WHERE s.status = :status")
+                        + " ORDER BY s.id DESC LIMIT :limit")
+                .param("before", beforeId == null ? Long.MAX_VALUE : beforeId)
+                .param("limit", limit);
+        if (visibleToUser != null) {
+            query = query.param("user", visibleToUser);
+        }
+        if (accountId != null) {
+            query = query.param("account", accountId);
+        }
+        if (status != null) {
+            query = query.param("status", status.name());
+        }
+        return query.query(ROW_MAPPER).list();
+    }
+
     /** Holds that are still PENDING although their time is up, soonest first. Not locked: callers re-check. */
     public List<Long> expiredHolds(Instant now, int limit) {
         return jdbc.sql("""

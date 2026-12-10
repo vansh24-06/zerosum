@@ -9,6 +9,7 @@ import com.zerosum.ledger.common.IllegalTransitionException;
 import com.zerosum.ledger.common.InsufficientFundsException;
 import com.zerosum.ledger.common.InvalidPostingException;
 import com.zerosum.ledger.common.NotFoundException;
+import com.zerosum.ledger.common.Page;
 import com.zerosum.ledger.journal.JournalService;
 import com.zerosum.ledger.journal.PostingLine;
 import com.zerosum.ledger.outbox.OutboxRepository;
@@ -193,6 +194,13 @@ public class TransferService {
     public List<TransferEvent> events(long id) {
         get(id); // 404 if the transfer doesn't exist
         return transfers.events(id);
+    }
+
+    /** Transfers newest first, a page at a time. Null filters are not applied; see the repository. */
+    @Transactional(readOnly = true)
+    public Page<Transfer, Long> list(Long visibleToUser, Long accountId, TransferStatus status, Long cursor,
+                                     int limit) {
+        return Page.of(transfers.page(visibleToUser, accountId, status, cursor, limit + 1), limit, Transfer::id);
     }
 
     /** Audit event and outbox row, in the same transaction as the money. */
