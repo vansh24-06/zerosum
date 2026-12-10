@@ -68,6 +68,10 @@ ledger:
       # At most max-transfers new transfers from one wallet in any sliding window. A 0s window never refuses.
       max-transfers: ${LEDGER_RISK_VELOCITY_MAX_TRANSFERS:10}
       window: ${LEDGER_RISK_VELOCITY_WINDOW:60s}
+    new-payee:
+      # Cooling-off: for this period after a wallet first pays someone, it may send them at most cap-paise in all.
+      cap-paise: ${LEDGER_RISK_NEW_PAYEE_CAP_PAISE:500000}                # ₹5,000
+      period: ${LEDGER_RISK_NEW_PAYEE_PERIOD:24h}
   security:
     # Base64 HMAC key (32+ bytes) that signs login tokens. No default on purpose: the app refuses to
     # start without one. Generate with: openssl rand -base64 32

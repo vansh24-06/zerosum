@@ -9,6 +9,7 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Optional;
 
 /** Insert-only access to the risk tables, and the ledger reads the rules are computed from. */
 @Repository
@@ -84,6 +85,38 @@ public class RiskRepository {
                 .param("n", n)
                 .param("after", utc(after))
                 .query(Integer.class)
+                .single();
+    }
+
+    /**
+     * When {@code from} first paid {@code to}; empty if it never has. One row of idx_transfers_from_to (V13),
+     * however many transfers the pair has made since.
+     */
+    public Optional<Instant> firstTransferAt(long from, long to) {
+        return jdbc.sql("""
+                        SELECT created_at FROM transfers
+                         WHERE from_account_id = :from AND to_account_id = :to
+                         ORDER BY id LIMIT 1
+                        """)
+                .param("from", from)
+                .param("to", to)
+                .query(OffsetDateTime.class)
+                .optional()
+                .map(OffsetDateTime::toInstant);
+    }
+
+    /**
+     * Everything {@code from} has sent {@code to}, whatever happened to it later (failed hold, reversal), as for
+     * the daily limit. Only asked while the pair is in cooling-off, so it reads a handful of rows.
+     */
+    public long sentTo(long from, long to) {
+        return jdbc.sql("""
+                        SELECT COALESCE(SUM(amount_paise), 0) FROM transfers
+                         WHERE from_account_id = :from AND to_account_id = :to
+                        """)
+                .param("from", from)
+                .param("to", to)
+                .query(Long.class)
                 .single();
     }
 

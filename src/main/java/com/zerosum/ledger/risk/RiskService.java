@@ -11,6 +11,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.Optional;
 
 /**
  * Pre-transfer risk checks: the rules a transfer must pass before any money moves.
@@ -63,9 +64,27 @@ public class RiskService {
                     "%s out of this wallet today already; %s more would pass the daily limit of %s"
                             .formatted(Paise.format(spentToday), Paise.format(amountPaise), Paise.format(daily)));
         }
+
+        // Cooling-off: the window opens with the FIRST transfer that went through (a refused attempt creates no
+        // transfer, so it starts nothing) and lasts newPayee.period. Until it closes, the total is capped.
+        RiskProperties.NewPayee newPayee = limits.newPayee();
+        Optional<Instant> windowEnds = risk.firstTransferAt(fromAccountId, toAccountId)
+                .map(first -> first.plus(newPayee.period()));
+        if (windowEnds.isEmpty() || now.isBefore(windowEnds.get())) {
+            long sentSoFar = windowEnds.isEmpty() ? 0 : risk.sentTo(fromAccountId, toAccountId);
+            if (amountPaise > newPayee.capPaise() - sentSoFar) {
+                throw new RiskRefusedException(RiskRule.NEW_PAYEE_CAP,
+                        "New payee: at most %s in all for the first %s; %s sent so far%s".formatted(
+                                Paise.format(newPayee.capPaise()), humanize(newPayee.period()),
+                                Paise.format(sentSoFar), windowEnds.map(e -> ", limit lifts at " + e).orElse("")));
+            }
+        }
     }
 
     private static String humanize(Duration d) {
+        if (d.toSeconds() % 3600 == 0) {
+            return d.toHours() + " h";
+        }
         return d.toSeconds() % 60 == 0 ? d.toMinutes() + " min" : d.toSeconds() + " s";
     }
 
