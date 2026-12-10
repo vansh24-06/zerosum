@@ -20,9 +20,10 @@ export function RouterProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener('popstate', onPop)
   }, [])
 
+  // `to` may carry a query (/send?from=5); `path` is only the pathname, which is what routes match on.
   const navigate = useCallback((to: string) => {
-    if (to !== window.location.pathname) window.history.pushState(null, '', to)
-    setPath(to)
+    if (to !== window.location.pathname + window.location.search) window.history.pushState(null, '', to)
+    setPath(window.location.pathname)
   }, [])
 
   const value = useMemo(() => ({ path, navigate }), [path, navigate])

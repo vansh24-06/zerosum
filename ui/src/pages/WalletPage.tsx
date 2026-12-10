@@ -62,6 +62,7 @@ export function WalletPage({ id }: { id: number }) {
             </div>
             <p className="balance big num">{formatPaise(balance.balancePaise)}</p>
           </div>
+          <Link to={`/send?from=${account.id}`}>Send money from this wallet →</Link>
         </section>
       )}
 

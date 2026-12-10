@@ -13,3 +13,23 @@ export function formatPaise(paise: number): string {
   const rupees = (abs - rest) / 100 // exact: abs - rest is a multiple of 100
   return `${sign}₹${groupIndian.format(rupees)}.${String(rest).padStart(2, '0')}`
 }
+
+/** The most rupees we accept in a form; keeps paise far below 2^53, where numbers stop being exact. */
+const MAX_RUPEE_DIGITS = 12
+
+/**
+ * Parses what a person typed ("1,234.5", "250", "0.75") into integer paise, using only string and integer
+ * arithmetic. parseFloat would be wrong: 0.29 * 100 = 28.999999999999996 in floating point.
+ */
+export function parseRupees(input: string): { paise: number } | { error: string } {
+  const text = input.trim().replace(/^₹\s*/, '').replace(/,/g, '')
+  const match = /^(\d+)(?:\.(\d{0,2}))?$/.exec(text)
+  if (!match) {
+    return { error: /\.\d{3,}$/.test(text) ? 'Use at most 2 digits after the point (paise).' : 'Enter an amount like 250 or 99.50.' }
+  }
+  const [, rupees, fraction = ''] = match
+  if (rupees.replace(/^0+/, '').length > MAX_RUPEE_DIGITS) return { error: 'That amount is too large.' }
+  const paise = Number(rupees) * 100 + Number(fraction.padEnd(2, '0'))
+  if (paise <= 0) return { error: 'Enter an amount greater than zero.' }
+  return { paise }
+}
