@@ -8,7 +8,8 @@
 //   retries   groups of iterations share one Idempotency-Key and resend it: must move money once
 // teardown(): sums every wallet's balance (must equal what setup put in) and checks none is negative.
 //
-// 422 "Insufficient funds" is an expected answer (the overdraft check working), not an error.
+// 422 "Insufficient funds" is an expected answer (the overdraft check working), not an error. So is a 422
+// risk refusal (a problem with a "code", e.g. DAILY_LIMIT), counted separately and tagged by rule.
 
 import http from 'k6/http';
 import exec from 'k6/execution';
@@ -22,12 +23,13 @@ const HOT_START_PAISE = 200_000;           // the hot wallet starts with ₹2,00
 const DURATION = __ENV.DURATION || '60s';
 const RUN = __ENV.RUN_ID || String(Date.now());
 
-// 201 created, 200 idempotent replay, 422 refused (insufficient funds). Anything else counts as failed.
+// 201 created, 200 idempotent replay, 422 refused (insufficient funds or a risk rule). Anything else fails.
 http.setResponseCallback(http.expectedStatuses(200, 201, 422));
 
 const created = new Counter('transfers_created');
 const replayed = new Counter('transfers_replayed');
 const refused = new Counter('transfers_refused_insufficient_funds');
+const refusedRisk = new Counter('transfers_refused_risk'); // tagged with the rule
 const transferLatency = new Trend('transfer_latency', true);
 
 export const options = {
@@ -95,9 +97,21 @@ function transfer(payer, payee, paise, key, scenario) {
   if (res.status === 201) created.add(1);
   else if (res.status === 200) replayed.add(1);
   else if (res.status === 422 && res.body.includes('Insufficient funds')) refused.add(1);
-  check(res, { 'transfer: 201, 200 replay, or 422 insufficient funds': (r) =>
-    r.status === 201 || r.status === 200 || (r.status === 422 && r.body.includes('Insufficient funds')) });
+  const riskCode = res.status === 422 ? riskRule(res) : null;
+  if (riskCode) refusedRisk.add(1, { rule: riskCode });
+  check(res, { 'transfer: 201, 200 replay, or 422 insufficient funds / risk refusal': (r) =>
+    r.status === 201 || r.status === 200
+      || (r.status === 422 && (r.body.includes('Insufficient funds') || riskCode !== null)) });
   return res;
+}
+
+/** A risk refusal's reason code ("DAILY_LIMIT"...), or null. */
+function riskRule(res) {
+  try {
+    return res.json('code') || null;
+  } catch (e) {
+    return null;
+  }
 }
 
 const pick = (n) => Math.floor(Math.random() * n);

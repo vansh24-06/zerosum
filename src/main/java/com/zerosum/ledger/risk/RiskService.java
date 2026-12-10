@@ -11,7 +11,6 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
-import java.util.Optional;
 
 /**
  * Pre-transfer risk checks: the rules a transfer must pass before any money moves.
@@ -26,13 +25,11 @@ import java.util.Optional;
 public class RiskService {
 
     private final RiskRepository risk;
-    private final KillSwitchRepository switches;
     private final RiskProperties limits;
     private final Clock clock;
 
-    public RiskService(RiskRepository risk, KillSwitchRepository switches, RiskProperties limits, Clock clock) {
+    public RiskService(RiskRepository risk, RiskProperties limits, Clock clock) {
         this.risk = risk;
-        this.switches = switches;
         this.limits = limits;
         this.clock = clock;
     }
@@ -45,15 +42,20 @@ public class RiskService {
         // Microseconds, as Postgres stores times: with nanoseconds, the driver would ROUND each bound below,
         // and a bound rounded up by a fraction of a microsecond can leave a transfer out of its own window.
         Instant now = clock.instant().truncatedTo(ChronoUnit.MICROS);
+        RiskProperties.Velocity velocity = limits.velocity();
+        RiskProperties.NewPayee newPayee = limits.newPayee();
+        // One statement reads what every rule needs (see RiskRepository.inputs); then the rules run in order.
+        RiskRepository.Inputs in = risk.inputs(fromAccountId, toAccountId, velocity.maxTransfers(),
+                now.minus(velocity.window()), BusinessDay.startOfDayContaining(now), now.minus(newPayee.period()));
 
         // Kill switches first. The admin's reason is internal (it may name a fraud case), so the customer
         // gets a generic message; the reason stays in the switch's own audit row.
-        if (switches.latestPause().map(SwitchEvent::on).orElse(false)) {
+        if (in.paused()) {
             throw new RiskRefusedException(RiskRule.TRANSFERS_PAUSED,
                     "Transfers are paused for now. Please try again later");
         }
         // Exact: a freeze takes this wallet's lock, which we hold, so it committed before we locked or waits.
-        if (switches.latestFreeze(fromAccountId).map(SwitchEvent::on).orElse(false)) {
+        if (in.payerFrozen()) {
             throw new RiskRefusedException(RiskRule.WALLET_FROZEN,
                     "This wallet is frozen: no money can leave it. Please contact support");
         }
@@ -63,35 +65,31 @@ public class RiskService {
                     .formatted(Paise.format(amountPaise), Paise.format(limits.maxTransferPaise())));
         }
 
-        RiskProperties.Velocity velocity = limits.velocity();
-        int recent = risk.recentTransfersFrom(fromAccountId, velocity.maxTransfers(), now.minus(velocity.window()));
-        if (recent >= velocity.maxTransfers()) {
+        if (in.recentTransfers() >= velocity.maxTransfers()) {
             throw new RiskRefusedException(RiskRule.VELOCITY, "This wallet already made %d transfers in the last %s"
-                    .formatted(recent, humanize(velocity.window())));
+                    .formatted(in.recentTransfers(), humanize(velocity.window())));
         }
 
         // Every debit since midnight (India), whatever caused it: transfers, holds (even ones later refunded),
         // reversals, back-office postings. Gross outflow, read from the ledger, never from a counter.
-        long spentToday = risk.debitsSince(fromAccountId, BusinessDay.startOfDayContaining(now));
         long daily = limits.dailyOutgoingPaise();
-        if (amountPaise > daily - spentToday) { // subtraction, not spentToday + amount: can't overflow
+        if (amountPaise > daily - in.spentToday()) { // subtraction, not spent + amount: can't overflow
             throw new RiskRefusedException(RiskRule.DAILY_LIMIT,
-                    "%s out of this wallet today already; %s more would pass the daily limit of %s"
-                            .formatted(Paise.format(spentToday), Paise.format(amountPaise), Paise.format(daily)));
+                    "%s out of this wallet today already; %s more would pass the daily limit of %s".formatted(
+                            Paise.format(in.spentToday()), Paise.format(amountPaise), Paise.format(daily)));
         }
 
         // Cooling-off: the window opens with the FIRST transfer that went through (a refused attempt creates no
         // transfer, so it starts nothing) and lasts newPayee.period. Until it closes, the total is capped.
-        RiskProperties.NewPayee newPayee = limits.newPayee();
-        Optional<Instant> windowEnds = risk.firstTransferAt(fromAccountId, toAccountId)
-                .map(first -> first.plus(newPayee.period()));
-        if (windowEnds.isEmpty() || now.isBefore(windowEnds.get())) {
-            long sentSoFar = windowEnds.isEmpty() ? 0 : risk.sentTo(fromAccountId, toAccountId);
+        Instant first = in.firstToPayeeAt();
+        if (first == null || now.isBefore(first.plus(newPayee.period()))) {
+            long sentSoFar = in.sentToPayee();
             if (amountPaise > newPayee.capPaise() - sentSoFar) {
                 throw new RiskRefusedException(RiskRule.NEW_PAYEE_CAP,
                         "New payee: at most %s in all for the first %s; %s sent so far%s".formatted(
                                 Paise.format(newPayee.capPaise()), humanize(newPayee.period()),
-                                Paise.format(sentSoFar), windowEnds.map(e -> ", limit lifts at " + e).orElse("")));
+                                Paise.format(sentSoFar),
+                                first == null ? "" : ", limit lifts at " + first.plus(newPayee.period())));
             }
         }
     }

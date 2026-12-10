@@ -68,3 +68,39 @@ one is acked, so the hot wallet's records go one after another (about 156/s here
 records are sent in parallel alongside them. A workload without one dominant account would drain faster.
 Going faster would mean relaxing that: pipelining an account's records and trusting the idempotent
 producer's ordering, which can reorder only when a send fails for good. Not needed at this load.
+
+## Phase 7: the cost of the risk checks
+
+Every new transfer now runs the risk rules (kill switches, max amount, velocity, daily limit from the ledger,
+new-payee cap) under the payer's lock, and two more indexes are written per transfer (debit entries by time,
+transfers by payer and payee). Measured 2026-12-10 on the same laptop, each run on a fresh throwaway stack,
+same k6 script: **before** = the commit just before Phase 7 (`aa93f3f`), built and run the same day.
+`results/summary.json` is the *after (one query)* run.
+
+Limits: production defaults (₹1,00,000 per transfer, ₹2,00,000 a day, ₹5,000 to a new payee in 24 h), except
+velocity, switched off with `LEDGER_RISK_VELOCITY_WINDOW=0s` (the check still runs and reads its rows). The
+hot scenario is one wallet paying out many times a second on purpose; the default 10 per minute would refuse
+nearly all of it and measure refusals, not cost. No transfer was refused by a risk rule in either Phase 7 run
+(k6 counts them separately as `transfers_refused_risk`).
+
+| Metric | Before | After (6 queries) | After (one query) |
+|---|---|---|---|
+| Transfers created (201) | 35,581 (**578/s**) | 30,093 (489/s) | 32,048 (**520/s**, −10%) |
+| HTTP requests (0 failed in all three) | 41,279 (671/s) | 35,339 (574/s) | 37,472 (608/s) |
+| Transfer latency p50 / p90 / **p95** / max | 75 / 160 / **194** / 636 ms | 88 / 185 / **226** / 921 ms | 84 / 172 / **211** / 767 ms |
+| Hot-wallet latency p95 | 212 ms | 248 ms | 230 ms |
+| Refused, insufficient funds / by a risk rule | 743 / – | 893 / 0 | 698 / 0 |
+
+**What the first version cost, and the fix.** The rules first read their inputs with six separate queries
+(pause, freeze, velocity, spent today, first transfer to the payee, total to the payee). They run while the
+payer's row lock is held, and every other transfer from that wallet queues behind it: six round trips inside
+the critical section, felt most on the hot wallet. Reading all six in one statement (`RiskRepository.inputs`)
+took throughput from 489/s back to 520/s.
+
+**What is left (about 10%)** is the work itself: one more statement per transfer, under the lock, and two
+more index entries per transfer. That is the price of computing limits from the ledger rather than a counter.
+One run of each on a shared laptop can't separate a few percent from noise (earlier runs here varied by about
+10%), so read it as "about a tenth", not a precise figure.
+
+**Correctness, all three runs:** sum of balances unchanged (1,180,000 paise), no wallet negative, whole ledger
+balanced, no idempotency key moved money twice, and Kafka held 2 records per outbox event.

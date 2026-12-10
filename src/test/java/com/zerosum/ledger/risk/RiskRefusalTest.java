@@ -33,6 +33,7 @@ class RiskRefusalTest extends RiskTestSupport {
     static final long MAX = 10_000;
 
     @Autowired TransferService transfers;
+    @Autowired KillSwitchService switches;
 
     @Test
     void transferAtTheMaximumIsAllowed() throws Exception {
@@ -111,6 +112,28 @@ class RiskRefusalTest extends RiskTestSupport {
 
         assertThat(balance(to)).isEqualTo(MAX);
         assertThat(decisionsFrom(from)).isEmpty();
+    }
+
+    /** When several rules apply, the first in {@link RiskRule} order is the one reported. */
+    @Test
+    void rulesAreCheckedInOrder() throws Exception {
+        TestUser alice = user();
+        long from = wallet(alice, 50_000);
+        long to = wallet(user(), 0);
+        long admin = jdbc.sql("SELECT id FROM users WHERE username = ?").param(ApiAuth.ADMIN).query(Long.class).single();
+        try {
+            switches.setFrozen(admin, from, true, "order test");
+            switches.setPaused(admin, true, "order test");
+            sendRefused(alice, from, to, MAX + 1, RiskRule.TRANSFERS_PAUSED);
+
+            switches.setPaused(admin, false, "order test");
+            sendRefused(alice, from, to, MAX + 1, RiskRule.WALLET_FROZEN);
+
+            switches.setFrozen(admin, from, false, "order test");
+            sendRefused(alice, from, to, MAX + 1, RiskRule.MAX_AMOUNT);
+        } finally {
+            switches.setPaused(admin, false, "order test cleanup");
+        }
     }
 
     @Test

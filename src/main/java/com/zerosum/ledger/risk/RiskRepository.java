@@ -9,7 +9,6 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
-import java.util.Optional;
 
 /** Insert-only access to the risk tables, and the ledger reads the rules are computed from. */
 @Repository
@@ -52,71 +51,65 @@ public class RiskRepository {
                 .single();
     }
 
-    /**
-     * Money that left the account since {@code since}: the sum of its DEBIT ledger entries. Straight from the
-     * ledger, so it can't drift from it; idx_ledger_entries_debits_by_time makes it a scan of just those rows.
-     */
-    public long debitsSince(long accountId, Instant since) {
-        return jdbc.sql("""
-                        SELECT COALESCE(SUM(amount_paise), 0)
-                          FROM ledger_entries
-                         WHERE account_id = :account AND direction = 'DEBIT' AND created_at >= :since
-                        """)
-                .param("account", accountId)
-                .param("since", utc(since))
-                .query(Long.class)
-                .single();
+    /** Everything the rules need about one transfer, read in ONE statement. */
+    public record Inputs(boolean paused, boolean payerFrozen, int recentTransfers, long spentToday,
+                         Instant firstToPayeeAt, long sentToPayee) {
     }
 
     /**
-     * How many of the account's latest {@code n} transfers (as payer) were created after {@code after}. Reads
-     * at most n rows, newest first, through idx_transfers_from_account: if all n are inside the window, the
-     * wallet has used up its rate, however many older transfers it has.
+     * Reads every rule's input in one round trip. The rules run while the payer's row lock is held, and every
+     * other transfer from that wallet waits for it: six separate queries meant six round trips inside that
+     * critical section. Each part is a short indexed read:
+     * <ul>
+     *   <li>switches: the latest event, by primary key / idx_wallet_freeze_events_account (V14)</li>
+     *   <li>velocity: the payer's latest N transfers, newest first, via idx_transfers_from_account (V10); if all
+     *       N are inside the window, the wallet has used up its rate, however many older transfers it has</li>
+     *   <li>spent today: SUM of the payer's DEBIT ledger entries since midnight, straight from the ledger so it
+     *       can't drift; idx_ledger_entries_debits_by_time (V12) makes it a scan of just those rows</li>
+     *   <li>new payee: the pair's first transfer, one row of idx_transfers_from_to (V13); the pair's total
+     *       (failed holds and reversals included) is only summed while the window is open: CASE evaluates
+     *       only the branch it takes</li>
+     * </ul>
+     *
+     * @param velocityN     read the payer's latest N transfers
+     * @param velocityAfter count those created after this
+     * @param dayStart      midnight (India) today
+     * @param payeeSince    now minus the cooling-off period: a first transfer after it means "still cooling off"
      */
-    public int recentTransfersFrom(long accountId, int n, Instant after) {
+    public Inputs inputs(long from, long to, int velocityN, Instant velocityAfter, Instant dayStart,
+                         Instant payeeSince) {
         return jdbc.sql("""
-                        SELECT COUNT(*)
-                          FROM (SELECT created_at FROM transfers
-                                 WHERE from_account_id = :account
-                                 ORDER BY id DESC LIMIT :n) latest
-                         WHERE latest.created_at > :after
-                        """)
-                .param("account", accountId)
-                .param("n", n)
-                .param("after", utc(after))
-                .query(Integer.class)
-                .single();
-    }
-
-    /**
-     * When {@code from} first paid {@code to}; empty if it never has. One row of idx_transfers_from_to (V13),
-     * however many transfers the pair has made since.
-     */
-    public Optional<Instant> firstTransferAt(long from, long to) {
-        return jdbc.sql("""
-                        SELECT created_at FROM transfers
-                         WHERE from_account_id = :from AND to_account_id = :to
-                         ORDER BY id LIMIT 1
+                        SELECT COALESCE((SELECT paused FROM transfer_switch_events ORDER BY id DESC LIMIT 1), FALSE)
+                                   AS paused,
+                               COALESCE((SELECT frozen FROM wallet_freeze_events WHERE account_id = :from
+                                          ORDER BY id DESC LIMIT 1), FALSE) AS frozen,
+                               (SELECT COUNT(*) FROM (SELECT created_at FROM transfers WHERE from_account_id = :from
+                                                       ORDER BY id DESC LIMIT :n) latest
+                                 WHERE latest.created_at > :velocityAfter) AS recent,
+                               (SELECT COALESCE(SUM(amount_paise), 0) FROM ledger_entries
+                                 WHERE account_id = :from AND direction = 'DEBIT' AND created_at >= :dayStart)
+                                   AS spent_today,
+                               f.first_at,
+                               CASE WHEN f.first_at > :payeeSince
+                                    THEN (SELECT COALESCE(SUM(amount_paise), 0) FROM transfers
+                                           WHERE from_account_id = :from AND to_account_id = :to)
+                                    ELSE 0 END AS sent_to_payee
+                          FROM (SELECT (SELECT created_at FROM transfers
+                                         WHERE from_account_id = :from AND to_account_id = :to
+                                         ORDER BY id LIMIT 1) AS first_at) f
                         """)
                 .param("from", from)
                 .param("to", to)
-                .query(OffsetDateTime.class)
-                .optional()
-                .map(OffsetDateTime::toInstant);
-    }
-
-    /**
-     * Everything {@code from} has sent {@code to}, whatever happened to it later (failed hold, reversal), as for
-     * the daily limit. Only asked while the pair is in cooling-off, so it reads a handful of rows.
-     */
-    public long sentTo(long from, long to) {
-        return jdbc.sql("""
-                        SELECT COALESCE(SUM(amount_paise), 0) FROM transfers
-                         WHERE from_account_id = :from AND to_account_id = :to
-                        """)
-                .param("from", from)
-                .param("to", to)
-                .query(Long.class)
+                .param("n", velocityN)
+                .param("velocityAfter", utc(velocityAfter))
+                .param("dayStart", utc(dayStart))
+                .param("payeeSince", utc(payeeSince))
+                .query((rs, n) -> {
+                    OffsetDateTime first = rs.getObject("first_at", OffsetDateTime.class);
+                    return new Inputs(rs.getBoolean("paused"), rs.getBoolean("frozen"), rs.getInt("recent"),
+                            rs.getLong("spent_today"), first == null ? null : first.toInstant(),
+                            rs.getLong("sent_to_payee"));
+                })
                 .single();
     }
 

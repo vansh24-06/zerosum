@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 # Load test against the running Compose stack, then the ledger invariants straight in Postgres.
 #
-#   docker compose up -d --build --wait
+#   LEDGER_RISK_VELOCITY_WINDOW=0s docker compose up -d --build --wait
 #   loadtest/run.sh                    # DURATION=120s USERS=100 loadtest/run.sh to change the load
+#
+# The velocity limit (10 transfers per wallet per minute by default) is switched off for the run: the "hot"
+# scenario is one wallet paying out many times a second on purpose, and would otherwise be refused almost
+# every time. A 0s window still runs the check, so its cost is measured; the other limits stay at defaults.
+#
+# COMPOSE_PROJECT_NAME selects another Compose project (default: zerosum), e.g. a throwaway stack.
 #
 # k6 runs in Docker on the Compose network (no install needed) and talks to the app as http://app:8080.
 # The summary (throughput, latency percentiles) is written to loadtest/results/summary.json.
@@ -15,7 +21,7 @@ HOST_DIR=$(pwd -W 2>/dev/null || pwd)
 export MSYS_NO_PATHCONV=1
 mkdir -p loadtest/results
 
-docker run --rm -i --network zerosum_default \
+docker run --rm -i --network "${COMPOSE_PROJECT_NAME:-zerosum}_default" \
   -v "$HOST_DIR/loadtest:/scripts" \
   -e BASE_URL=http://app:8080 \
   -e ADMIN_USERNAME="$LEDGER_ADMIN_USERNAME" -e ADMIN_PASSWORD="$LEDGER_ADMIN_PASSWORD" \
