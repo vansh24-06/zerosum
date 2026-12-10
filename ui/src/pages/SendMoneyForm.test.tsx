@@ -124,6 +124,47 @@ describe('SendMoneyForm', () => {
     expect(screen.queryByText(/Retry/)).not.toBeInTheDocument()
   })
 
+  it('shows a risk refusal with a plain heading, the server\'s numbers, and that no money moved', async () => {
+    const fetch = mockFetch()
+    fetch.mockResolvedValueOnce(
+      json(
+        {
+          title: 'Refused by risk check',
+          status: 422,
+          code: 'DAILY_LIMIT',
+          detail: '₹1900.00 out of this wallet today already; ₹123.50 more would pass the daily limit of ₹2000.00',
+        },
+        422,
+      ),
+    )
+    renderLoggedIn(<SendMoneyForm wallets={[wallet]} />)
+    const user = await fillForm()
+
+    await user.click(screen.getByRole('button', { name: 'Send' }))
+
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('Daily limit reached.')
+    expect(alert).toHaveTextContent('₹123.50 more would pass the daily limit of ₹2000.00')
+    expect(alert).toHaveTextContent('Stopped by a safety check before any money moved.')
+    expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled() // a definite "no": not a retry
+  })
+
+  it.each([
+    ['WALLET_FROZEN', 'This wallet is frozen.'],
+    ['TRANSFERS_PAUSED', 'Transfers are paused.'],
+    ['NEW_PAYEE_CAP', 'New payee limit.'],
+    ['VELOCITY', 'Too many transfers in a short time.'],
+    ['MAX_AMOUNT', 'Over the limit for one transfer.'],
+  ])('names the %s refusal', async (code, heading) => {
+    mockFetch().mockResolvedValueOnce(json({ title: 'Refused by risk check', status: 422, code, detail: 'details' }, 422))
+    renderLoggedIn(<SendMoneyForm wallets={[wallet]} />)
+    const user = await fillForm()
+
+    await user.click(screen.getByRole('button', { name: 'Send' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(`${heading} details`)
+  })
+
   it('checks the amount before sending anything', async () => {
     const fetch = mockFetch()
     renderLoggedIn(<SendMoneyForm wallets={[wallet]} />)

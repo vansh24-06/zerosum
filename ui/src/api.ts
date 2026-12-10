@@ -2,16 +2,21 @@
 // (and nginx in Docker) forwards to the Spring app. Money is always integer paise here; only the UI
 // formats it as rupees (see money.ts).
 
-/** The API answered with an error. Spring sends RFC 9457 "problem details": {title, status, detail}. */
+/**
+ * The API answered with an error. Spring sends RFC 9457 "problem details": {title, status, detail}. Risk
+ * refusals add a stable `code` (the rule, e.g. "DAILY_LIMIT") to switch on; `detail` is for people.
+ */
 export class ApiError extends Error {
   readonly status: number
   readonly title: string
+  readonly code: string | undefined
 
-  constructor(status: number, title: string, detail: string) {
+  constructor(status: number, title: string, detail: string, code?: string) {
     super(detail)
     this.name = 'ApiError'
     this.status = status
     this.title = title
+    this.code = code
   }
 }
 
@@ -55,7 +60,8 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
   const text = await response.text()
   const json = text ? safeJson(text) : undefined
   if (!response.ok) {
-    throw new ApiError(response.status, json?.title ?? response.statusText, errorDetail(response.status, json))
+    const code = typeof json?.code === 'string' ? json.code : undefined
+    throw new ApiError(response.status, json?.title ?? response.statusText, errorDetail(response.status, json), code)
   }
   return { data: json as T, status: response.status, headers: response.headers }
 }
@@ -177,4 +183,43 @@ export interface ReconciliationReport {
     ledgerAmountPaise: number | null
     fileAmountPaise: number | null
   }[]
+}
+
+/** Why a risk check refused a transfer (the 422's `code`). */
+export type RiskRule = 'TRANSFERS_PAUSED' | 'WALLET_FROZEN' | 'MAX_AMOUNT' | 'VELOCITY' | 'DAILY_LIMIT' | 'NEW_PAYEE_CAP'
+
+/** One refused transfer. userId is null for internal (back-office) callers. */
+export interface RiskDecision {
+  id: number
+  userId: number | null
+  fromAccountId: number
+  toAccountId: number
+  amountPaise: number
+  idempotencyKey: string
+  rule: RiskRule
+  reason: string
+  createdAt: string
+}
+
+/** One kill-switch change: a wallet frozen/unfrozen (accountId set) or transfers paused/resumed (null). */
+export interface SwitchEvent {
+  id: number
+  accountId: number | null
+  on: boolean
+  adminUserId: number
+  reason: string
+  createdAt: string
+}
+
+/** A switch after a request: on = frozen / paused; changed = false if it was already in that state. */
+export interface SwitchState {
+  accountId: number | null
+  on: boolean
+  changed: boolean
+  lastChange: SwitchEvent | null
+}
+
+export interface RiskStatus {
+  transfers: SwitchState
+  frozenWallets: SwitchEvent[]
 }

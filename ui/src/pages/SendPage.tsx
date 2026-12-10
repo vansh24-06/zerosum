@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
-import { ApiError, NetworkError, type AccountSummary, type Page, type Transfer } from '../api'
+import { ApiError, NetworkError, type AccountSummary, type Page, type RiskRule, type Transfer } from '../api'
 import { useAuth, useSession } from '../auth'
 import { ErrorMessage } from '../components'
 import { formatPaise, parseRupees } from '../money'
@@ -162,6 +162,16 @@ export function SendMoneyForm({
   )
 }
 
+/** A plain-words heading for each risk refusal; the server's detail (with the numbers) follows it. */
+export const RISK_HEADINGS: Record<RiskRule, string> = {
+  TRANSFERS_PAUSED: 'Transfers are paused.',
+  WALLET_FROZEN: 'This wallet is frozen.',
+  MAX_AMOUNT: 'Over the limit for one transfer.',
+  VELOCITY: 'Too many transfers in a short time.',
+  DAILY_LIMIT: 'Daily limit reached.',
+  NEW_PAYEE_CAP: 'New payee limit.',
+}
+
 function TransferError({ error, uncertain }: { error: unknown; uncertain: boolean }) {
   if (!error) return null
   if (uncertain) {
@@ -169,6 +179,14 @@ function TransferError({ error, uncertain }: { error: unknown; uncertain: boolea
       <div className="error" role="alert">
         <strong>We couldn't confirm the transfer.</strong> {(error as Error).message} It may or may not have gone
         through. Retrying is safe: it reuses this attempt's key, so the money can only move once.
+      </div>
+    )
+  }
+  if (error instanceof ApiError && error.status === 422 && error.code && error.code in RISK_HEADINGS) {
+    return (
+      <div className="error risk" role="alert">
+        <strong>{RISK_HEADINGS[error.code as RiskRule]}</strong> {error.message}
+        <p className="hint">Stopped by a safety check before any money moved. Nothing was taken from your wallet.</p>
       </div>
     )
   }

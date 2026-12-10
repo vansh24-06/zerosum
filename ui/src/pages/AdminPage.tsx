@@ -4,9 +4,10 @@ import { useAuth, useSession } from '../auth'
 import { ErrorMessage, formatDateTime } from '../components'
 import { formatPaise } from '../money'
 import { usePaged } from '../usePaged'
+import { RiskAdmin } from './RiskAdmin'
 
-// Read-only. Showing this page is a convenience: the server refuses admin data to non-admins (403) whatever
-// the browser does.
+// Showing this page is a convenience: the server refuses admin data and actions to non-admins (403) whatever
+// the browser does. The only actions here are the kill switches (see RiskAdmin).
 
 const STATUSES: TransferStatus[] = ['PENDING', 'COMPLETED', 'FAILED', 'REVERSED']
 
@@ -18,6 +19,7 @@ export function AdminPage() {
       <div className="page-head">
         <h2>Admin</h2>
       </div>
+      <RiskAdmin />
       <LatestReconciliation />
       <RecentTransfers />
       <Reversals />

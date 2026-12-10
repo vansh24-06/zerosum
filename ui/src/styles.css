@@ -168,6 +168,13 @@ button.primary {
   font-weight: 600;
 }
 
+button.danger {
+  background: #b3412b;
+  border-color: #b3412b;
+  color: #fff;
+  font-weight: 600;
+}
+
 button.link {
   border: none;
   background: none;
@@ -386,4 +393,29 @@ th.amount {
 
 .narrow {
   max-width: 520px;
+}
+
+/* ---------- Risk ---------- */
+
+.error.risk .hint {
+  margin-top: 0.35rem;
+  color: inherit;
+}
+
+form.switch {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  margin-bottom: 1rem;
+}
+
+.row {
+  display: flex;
+  gap: 0.6rem;
+  align-items: flex-end;
+  flex-wrap: wrap;
+}
+
+.row .grow {
+  flex: 1 1 220px;
 }
