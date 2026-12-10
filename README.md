@@ -91,20 +91,15 @@ push and pull request.
 
 **Run it.** `docker compose up -d --build --wait`, then open <http://localhost:3000> (`UI_PORT` in `.env`
 changes the port). Sign up, open a wallet, and fund it as the admin: a new wallet starts at ₹0.00 and only an
-admin can post top-ups. The admin is `LEDGER_ADMIN_USERNAME` / `LEDGER_ADMIN_PASSWORD` from `.env`:
+admin can post top-ups. With `$ADMIN_TOKEN` and the `$CASH` account from
+[A transfer, step by step](#a-transfer-step-by-step), top up wallet #7 (the number on the wallet's card)
+with ₹5,000.00:
 
 ```bash
-B=http://localhost:8080; J='Content-Type: application/json'
-ADMIN_TOKEN=$(curl -s -X POST $B/auth/login -H "$J" -d '{"username":"admin","password":"<LEDGER_ADMIN_PASSWORD>"}' \
-  | sed 's/.*"accessToken":"\([^"]*\)".*/\1/')
-# Once: a cash account (an ASSET) for money coming into the bank. Note its "id".
-curl -s -X POST $B/accounts -H "$J" -H "Authorization: Bearer $ADMIN_TOKEN" \
-  -d '{"code":"cash","name":"Cash","type":"ASSET"}'
-# Top up wallet #WALLET (shown on the wallet's card) with ₹5,000.00 from cash account #CASH:
-curl -s -X POST $B/ledger-transactions -H "$J" -H "Authorization: Bearer $ADMIN_TOKEN" -d '{
-  "description": "top-up",
-  "lines": [{"accountId": CASH,   "direction": "DEBIT",  "amountPaise": 500000},
-            {"accountId": WALLET, "direction": "CREDIT", "amountPaise": 500000}]}'
+curl -s -X POST $B/ledger-transactions -H "$J" -H "Authorization: Bearer $ADMIN_TOKEN" -d "{
+  \"description\": \"top-up\",
+  \"lines\": [{\"accountId\": $CASH, \"direction\": \"DEBIT\",  \"amountPaise\": 500000},
+            {\"accountId\": 7,     \"direction\": \"CREDIT\", \"amountPaise\": 500000}]}"
 ```
 
 For development, run the API with `./mvnw spring-boot:test-run` and the UI with `cd ui && npm install && npm run dev`
@@ -153,35 +148,44 @@ Errors are [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem-details JS
 
 ### A transfer, step by step
 
+Runs top to bottom as is; each id is read from the response that created it.
+
 ```bash
 B=http://localhost:8080; J='Content-Type: application/json'
+token() { sed 's/.*"accessToken":"\([^"]*\)".*/\1/'; }  # the token from a login response
+id()    { sed 's/^{"id":\([0-9]*\),.*/\1/'; }          # the id from a created account
 
-# Sign up and log in (the token is in "accessToken")
-curl -s -X POST $B/auth/register -H "$J" -d '{"username":"alice","password":"correct-horse-1"}'
-TOKEN=$(curl -s -X POST $B/auth/login -H "$J" -d '{"username":"alice","password":"correct-horse-1"}' \
-  | sed 's/.*"accessToken":"\([^"]*\)".*/\1/')
-
+# Alice and Bob sign up and log in
+for u in alice bob; do
+  curl -s -X POST $B/auth/register -H "$J" -d "{\"username\":\"$u\",\"password\":\"correct-horse-$u\"}"; echo
+done
+ALICE_TOKEN=$(curl -s -X POST $B/auth/login -H "$J" -d '{"username":"alice","password":"correct-horse-alice"}' | token)
+BOB_TOKEN=$(curl -s -X POST $B/auth/login -H "$J" -d '{"username":"bob","password":"correct-horse-bob"}' | token)
 # The admin from .env logs in the same way
-ADMIN_TOKEN=$(curl -s -X POST $B/auth/login -H "$J" -d '{"username":"admin","password":"<LEDGER_ADMIN_PASSWORD>"}' \
-  | sed 's/.*"accessToken":"\([^"]*\)".*/\1/')
+ADMIN_TOKEN=$(curl -s -X POST $B/auth/login -H "$J" -d '{"username":"admin","password":"<LEDGER_ADMIN_PASSWORD>"}' | token)
 
-# Open your wallet (a LIABILITY account: money the bank owes you). Ids below are examples:
-# use the "id" each call returns (here 1 = the bank's cash account, 2 = Alice, 3 = Bob).
-curl -s -X POST $B/accounts -H "$J" -H "Authorization: Bearer $TOKEN" \
-  -d '{"code":"wallet:alice","name":"Alice","type":"LIABILITY"}'
+# Each opens a wallet: a LIABILITY account, money the bank owes its owner
+ALICE=$(curl -s -X POST $B/accounts -H "$J" -H "Authorization: Bearer $ALICE_TOKEN" \
+  -d '{"code":"wallet:alice","name":"Alice","type":"LIABILITY"}' | id)
+BOB=$(curl -s -X POST $B/accounts -H "$J" -H "Authorization: Bearer $BOB_TOKEN" \
+  -d '{"code":"wallet:bob","name":"Bob","type":"LIABILITY"}' | id)
 
-# An admin tops it up: debit the bank's cash (asset), credit the wallet. Amounts are in paise.
-curl -s -X POST $B/ledger-transactions -H "$J" -H "Authorization: Bearer $ADMIN_TOKEN" -d '{
-  "description": "top-up",
-  "lines": [{"accountId": 1, "direction": "DEBIT",  "amountPaise": 50000},
-            {"accountId": 2, "direction": "CREDIT", "amountPaise": 50000}]}'
+# Once: the admin opens the bank's cash account, an ASSET: money that came in from outside
+CASH=$(curl -s -X POST $B/accounts -H "$J" -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"code":"cash","name":"Cash","type":"ASSET"}' | id)
 
-# Pay Bob ₹123.45. Retrying with the same key returns the same transfer (200, Idempotency-Replayed: true).
-curl -s -X POST $B/transfers -H "$J" -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: 7f3c-dinner" \
-  -d '{"fromAccountId": 2, "toAccountId": 3, "amountPaise": 12345, "description": "dinner"}'
+# The admin tops up Alice with ₹500.00: debit cash, credit her wallet. Amounts are in paise.
+curl -s -X POST $B/ledger-transactions -H "$J" -H "Authorization: Bearer $ADMIN_TOKEN" -d "{
+  \"description\": \"top-up\",
+  \"lines\": [{\"accountId\": $CASH,  \"direction\": \"DEBIT\",  \"amountPaise\": 50000},
+            {\"accountId\": $ALICE, \"direction\": \"CREDIT\", \"amountPaise\": 50000}]}"; echo
 
-curl -s $B/accounts/2/balance -H "Authorization: Bearer $TOKEN"
-# {"accountId":2,"balancePaise":37655,"display":"₹376.55","currency":"INR"}
+# Alice pays Bob ₹123.45. Retrying with the same key returns the same transfer (200, Idempotency-Replayed: true).
+curl -s -X POST $B/transfers -H "$J" -H "Authorization: Bearer $ALICE_TOKEN" -H "Idempotency-Key: 7f3c-dinner" \
+  -d "{\"fromAccountId\": $ALICE, \"toAccountId\": $BOB, \"amountPaise\": 12345, \"description\": \"dinner\"}"; echo
+
+curl -s $B/accounts/$ALICE/balance -H "Authorization: Bearer $ALICE_TOKEN"; echo
+# {"accountId":…,"balancePaise":37655,"display":"₹376.55","currency":"INR"}
 ```
 
 `scripts/smoke.sh` runs this whole flow with assertions.
