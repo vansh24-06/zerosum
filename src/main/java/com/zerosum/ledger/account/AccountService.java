@@ -2,6 +2,7 @@ package com.zerosum.ledger.account;
 
 import com.zerosum.ledger.common.AccountType;
 import com.zerosum.ledger.common.NotFoundException;
+import com.zerosum.ledger.common.Page;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -36,6 +37,12 @@ public class AccountService {
     @Transactional(readOnly = true)
     public Optional<Account> find(long id) {
         return accounts.findById(id);
+    }
+
+    /** Accounts newest first, a page at a time; {@code ownerUserId} null means every owner. */
+    @Transactional(readOnly = true)
+    public Page<AccountSummary, Long> list(Long ownerUserId, Long cursor, int limit) {
+        return Page.of(accounts.page(ownerUserId, cursor, limit + 1), limit, AccountSummary::id);
     }
 
     /** Balance in paise, in the account's normal sense (see {@link AccountType}). */

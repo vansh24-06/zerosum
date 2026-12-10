@@ -46,6 +46,20 @@ public class AccessGuard {
         return caller.userId();
     }
 
+    /**
+     * Whose accounts a list shows. Users: their own (asking for anyone else's is 403). Admins: the owner
+     * they name, or every account (null) if they name none.
+     */
+    public Long ownerFilterForList(Caller caller, Long requestedOwner) {
+        if (caller.admin()) {
+            return requestedOwner;
+        }
+        if (requestedOwner != null && requestedOwner != caller.userId()) {
+            throw new ForbiddenException("You can only list your own accounts");
+        }
+        return caller.userId();
+    }
+
     /** Spending: only the owner, admins included. Admins move money with /ledger-transactions instead. */
     public void requireCanSpendFrom(Caller caller, long accountId) {
         Long owner = accounts.find(accountId).map(Account::ownerUserId).orElse(null);

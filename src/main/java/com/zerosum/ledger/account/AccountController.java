@@ -1,6 +1,7 @@
 package com.zerosum.ledger.account;
 
 import com.zerosum.ledger.common.AccountType;
+import com.zerosum.ledger.common.Page;
 import com.zerosum.ledger.common.Paise;
 import com.zerosum.ledger.security.AccessGuard;
 import com.zerosum.ledger.security.Caller;
@@ -39,6 +40,21 @@ public class AccountController {
     public Account open(@Valid @RequestBody OpenAccountRequest req, Authentication auth) {
         Long owner = guard.ownerForNewAccount(Caller.of(auth), req.type(), req.ownerUserId());
         return service.open(req.code(), req.name(), req.type(), owner);
+    }
+
+    /**
+     * Accounts with their balances, newest first, a page at a time ({@link Page}). Users see their own;
+     * admins see everyone's, or one owner's with {@code ?ownerUserId=}.
+     */
+    @GetMapping
+    public Page<AccountSummary, Long> list(@RequestParam(required = false) Long ownerUserId,
+                                           @RequestParam(required = false) Long cursor,
+                                           @RequestParam(defaultValue = "" + Page.DEFAULT_LIMIT) int limit,
+                                           Authentication auth) {
+        Long owner = guard.ownerFilterForList(Caller.of(auth), ownerUserId);
+        Page.requireValidLimit(limit);
+        Page.requireValidIdCursor(cursor);
+        return service.list(owner, cursor, limit);
     }
 
     // "Authentication auth" as a parameter: Spring MVC passes in the logged-in user from Spring Security.

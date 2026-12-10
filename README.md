@@ -65,7 +65,7 @@ docker compose down                  # add -v to also delete the data volumes
 
 | Command | What it does |
 |---|---|
-| `./mvnw test` | All 96 tests, against throwaway Postgres and Kafka containers (Testcontainers) |
+| `./mvnw test` | All 110 tests, against throwaway Postgres and Kafka containers (Testcontainers) |
 | `./mvnw spring-boot:test-run` | The app on localhost:8080 with its own throwaway Postgres |
 | `loadtest/run.sh` | k6 load test against the Compose stack, then ledger invariants in Postgres |
 
@@ -81,6 +81,7 @@ No token or a bad one is **401**; a valid token without permission is **403**.
 | POST | `/auth/register` | anyone | Sign up (always a plain user) |
 | POST | `/auth/login` | anyone | Get a 15-minute token |
 | POST | `/accounts` | user, admin | Open an account (users: own wallets only) |
+| GET | `/accounts?ownerUserId=&limit=50&cursor=…` | user, admin | Accounts with balances, newest first: `{items, nextCursor}` (users: own only) |
 | GET | `/accounts/{id}`, `/{id}/balance` | owner, admin | Details, balance |
 | GET | `/accounts/{id}/entries?limit=50&cursor=…` | owner, admin | Statement, newest first, a page at a time: `{entries, nextCursor}` |
 | POST | `/ledger-transactions` | admin | Raw balanced posting (top-ups, fees); no overdraft check |

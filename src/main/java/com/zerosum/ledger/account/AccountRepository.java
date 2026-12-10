@@ -79,6 +79,37 @@ public class AccountRepository {
     }
 
     /**
+     * Keyset page, newest first: up to {@code limit} accounts with id below {@code beforeId} (all, if null),
+     * owned by {@code ownerUserId} (any owner, system accounts included, if null). Each row carries its raw
+     * debit-minus-credit sum, computed from the entries like {@link #sumDebitMinusCredit}.
+     */
+    public List<AccountSummary> page(Long ownerUserId, Long beforeId, int limit) {
+        var query = jdbc.sql("""
+                        SELECT a.id, a.code, a.name, a.type, a.currency, a.owner_user_id, a.created_at,
+                               (SELECT COALESCE(SUM(CASE e.direction WHEN 'DEBIT' THEN e.amount_paise
+                                                                     ELSE -e.amount_paise END), 0)
+                                  FROM ledger_entries e
+                                 WHERE e.account_id = a.id) AS debit_minus_credit
+                          FROM accounts a
+                         WHERE a.id < :before %s
+                         ORDER BY a.id DESC
+                         LIMIT :limit
+                        """.formatted(ownerUserId == null ? "" : "AND a.owner_user_id = :owner"))
+                .param("before", beforeId == null ? Long.MAX_VALUE : beforeId)
+                .param("limit", limit);
+        if (ownerUserId != null) {
+            query = query.param("owner", ownerUserId);
+        }
+        return query.query((rs, n) -> {
+            AccountType type = AccountType.valueOf(rs.getString("type"));
+            return new AccountSummary(rs.getLong("id"), rs.getString("code"), rs.getString("name"), type,
+                    rs.getString("currency"), rs.getObject("owner_user_id", Long.class),
+                    rs.getObject("created_at", OffsetDateTime.class),
+                    type.balanceFromDebitMinusCredit(rs.getLong("debit_minus_credit")));
+        }).list();
+    }
+
+    /**
      * Raw "sum of debits minus sum of credits" for one account, computed by Postgres.
      * This is the heart of rule "balance = sum of entries": nothing is cached.
      */
