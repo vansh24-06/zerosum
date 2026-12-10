@@ -57,7 +57,7 @@ public class JournalService {
     }
 
     /** A page of a statement. {@code nextCursor}: pass it as {@code cursor} for the next page; null on the last. */
-    public record EntryPage(List<LedgerTransaction.Entry> entries, Long nextCursor) {
+    public record EntryPage(List<StatementEntry> entries, Long nextCursor) {
     }
 
     /**
@@ -66,11 +66,11 @@ public class JournalService {
      */
     @Transactional(readOnly = true)
     public EntryPage entryPage(long accountId, Long cursor, int limit) {
-        List<LedgerTransaction.Entry> rows = journal.entriesForAccount(accountId, cursor, limit + 1);
+        List<StatementEntry> rows = journal.statementPage(accountId, cursor, limit + 1);
         if (rows.size() <= limit) {
             return new EntryPage(rows, null);
         }
-        List<LedgerTransaction.Entry> page = List.copyOf(rows.subList(0, limit));
+        List<StatementEntry> page = List.copyOf(rows.subList(0, limit));
         return new EntryPage(page, page.getLast().id());
     }
 }

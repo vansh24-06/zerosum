@@ -72,22 +72,29 @@ public class JournalRepository {
     }
 
     /**
-     * Keyset page, newest first: up to {@code limit} entries with id below {@code beforeId} (all, if null).
-     * Walks idx_ledger_entries_account (account_id, id) backwards from the cursor, so page 1,000 costs the
-     * same as page 1: there is no OFFSET to count past.
+     * Keyset page, newest first: up to {@code limit} entries with id below {@code beforeId} (all, if null),
+     * each with its transaction's description. Walks idx_ledger_entries_account (account_id, id) backwards
+     * from the cursor, so page 1,000 costs the same as page 1: there is no OFFSET to count past. The join is
+     * one primary-key lookup per returned row.
      */
-    public List<LedgerTransaction.Entry> entriesForAccount(long accountId, Long beforeId, int limit) {
-        return jdbc.sql("SELECT " + ENTRY_COLUMNS + """
-                         FROM ledger_entries
-                        WHERE account_id = :id
-                          AND id < :before
-                        ORDER BY id DESC
-                        LIMIT :limit
+    public List<StatementEntry> statementPage(long accountId, Long beforeId, int limit) {
+        return jdbc.sql("""
+                        SELECT e.id, e.transaction_id, e.account_id, e.direction, e.amount_paise, e.created_at,
+                               t.description
+                          FROM ledger_entries e
+                          JOIN ledger_transactions t ON t.id = e.transaction_id
+                         WHERE e.account_id = :id
+                           AND e.id < :before
+                         ORDER BY e.id DESC
+                         LIMIT :limit
                         """)
                 .param("id", accountId)
                 .param("before", beforeId == null ? Long.MAX_VALUE : beforeId)
                 .param("limit", limit)
-                .query(ENTRY_MAPPER)
+                .query((rs, n) -> new StatementEntry(rs.getLong("id"), rs.getLong("transaction_id"),
+                        rs.getLong("account_id"), Direction.valueOf(rs.getString("direction")),
+                        rs.getLong("amount_paise"), rs.getObject("created_at", OffsetDateTime.class),
+                        rs.getString("description")))
                 .list();
     }
 }
